@@ -1,0 +1,96 @@
+# LRD Configuration Example
+# Copy this to config.yaml and fill in your values
+#
+# v0.5: there is no `llm:` provider block — all LLM work flows through the
+# executor (Claude Code CLI by default). Install and authenticate it separately.
+
+# Agent Configuration
+agent:
+  name: my-lrd-agent
+
+# Daemon (orchestrator) Configuration
+daemon:
+  # Named executor profiles. A task can name one (`bbs submit --executor deep`),
+  # otherwise executor_policy decides. `lrd executors` lists them.
+  executors:
+    fast:
+      adapter: pi
+      model: haiku
+      provider: anthropic
+      description: "Cheap and quick. Mechanical edits, docs, small fixes."
+    deep:
+      adapter: claude_code
+      model: sonnet
+      # Repo work must run commands and commit: acceptEdits allows edits but
+      # not bash, so a task will describe its work instead of doing it
+      permission_mode: bypassPermissions
+      description: "Strong reasoning. Design, refactors, debugging."
+  executor: deep              # default profile
+  evaluator: fast             # profile that scores results and judges
+  executor_policy: default    # default | detect (repo conventions) | llm (ask a model)
+
+  # Older single-executor form (still supported; ignored when `executors` is set):
+  # executor: claude_code
+  # executor_config: {model: sonnet}
+  max_concurrent: 3           # parallel task executions
+  enable_evaluation: true     # run evaluator after each execution
+  max_gate_retries: 2         # re-executions allowed when a task's verifier fails
+  task_timeout: 1800          # hard limit per executor run (s); hung CLIs are killed
+  enable_maintenance: true    # queue dreaming (memory maintenance) as a scheduled goal
+  dream_every: 0              # dream every N processed goals; 0 = only on `lrd memory dream`
+  forget_after: 100           # a memory entry no run used in N runs may be forgotten
+  dream_trial_pairs: 20       # a dream merges only after N paired tasks say it is not worse
+  enable_evolution: true      # harness evolution experiments (gated by LLM judge)
+  evolution_every: 50         # queue a proposal every N processed goals
+  # evolution_traffic_every: 3  # route every Nth task through an experiment
+  evolution_auto_merge: true  # true: the judge merges on its own (autonomous)
+                              # false: merge verdicts wait for
+                              #        `lrd evolution merge|kill <name>`
+  # target_repo: ~/src/foo    # repo this instance manages: tasks run in per-task
+  #                           # worktrees on lrd/<task-id> branches (PR-ready)
+  # What this instance can do that probing cannot see. A skill declaring
+  # `lrd-needs` is withheld from runs until every token is satisfied;
+  # cmd:/env:/net: tokens are probed, anything else must be asserted here.
+  # capabilities:
+  #   - cluster:prod
+  #   - gpu:cuda
+  max_followup_depth: 3       # evaluator follow-up chain limit
+  # Race an unasked goal every Nth task. Replay can only compare executors that
+  # actually ran, so an instance that never races learns nothing about racing —
+  # this is what fills the history its policy is scored against (0 = never).
+  explore_every: 0
+  # Replay scores a policy in money: a delivered task is worth this much, and
+  # an hour of wall-clock costs that much. They decide how much cheap-but-worse
+  # is worth trading for — with runs at cents and a delivery at $1, cost is a
+  # few percent of the decision and racing is usually right. That is a real
+  # answer, not a default to fight.
+  delivery_value: 1.0
+  hour_value: 0.0
+  connectors:
+    webhook:
+      port: 8080
+    # Federate with other instances over a git remote — a private forge repo,
+    # a bare repo over a tailnet, or Radicle. Pull-only: nothing listens, and
+    # no instance is exposed. See docs/DESIGN.md, "Fleet".
+    # fleet:
+    #   remote: git@github.com:you/lrd-fleet.git
+    #   poll: 30
+    #   # Trust that grows without a decision per pair. Lineage: the agent
+    #   # that created me and the ones I created, verified from my own
+    #   # lineage.yaml. Roster: one signed membership document published by
+    #   # the authority — pin its fingerprint, or anyone with write access to
+    #   # the remote could issue membership.
+    #   authority: root
+    #   authority_fingerprint: SHA256:...
+    #   lineage_trust: trusted        # none | trusted | delegated
+    # cron:
+    #   schedules:
+    #     - schedule: "0 * * * *"
+    #       goal: "hourly maintenance"
+
+# Federation (optional, requires lrd[matrix])
+# federation:
+#   transport: matrix
+#   homeserver: https://matrix.example.org
+#   user_id: "@lrd:example.org"
+#   access_token: ${MATRIX_ACCESS_TOKEN}
