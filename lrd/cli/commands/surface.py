@@ -62,7 +62,7 @@ def cmd_surface_owui(args: argparse.Namespace) -> int:
         return reply.status_code, (reply.json() if reply.content else {})
 
     channel = OpenWebUIChannel(str(spec["url"]), str(spec["token"]), str(spec["channel"]))
-    state = Path(args.data_path) / "workspace" / "surfaces" / "owui.json"
+    state = Path(args.data_path) / ".bbs" / "surfaces" / "owui.json"
     bridge = Bridge(channel, call, str(spec["bot_user_id"]), state)
     ok(f"bridging channel {spec['channel']} on {spec['url']} to {gateway}")
     while True:

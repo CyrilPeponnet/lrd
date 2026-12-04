@@ -51,6 +51,7 @@ from lrd.runtime.orchestration.context import ContextMixin
 from lrd.runtime.orchestration.evolution_loop import EVOLUTION_REVIEW_INTERVAL, EvolutionLoopMixin
 from lrd.runtime.orchestration.executors import ExecutorsMixin
 from lrd.runtime.orchestration.fleet import FleetMixin
+from lrd.runtime.orchestration.persistence import PersistenceMixin
 from lrd.runtime.orchestration.repair import RepairMixin
 from lrd.runtime.orchestration.results import ResultsMixin
 from lrd.runtime.orchestration.tasks import EXECUTOR_BACKOFF_BASE, EXECUTOR_BACKOFF_MAX, TasksMixin
@@ -77,6 +78,7 @@ class AgentDaemon(
     FleetMixin,
     ContextMixin,
     ResultsMixin,
+    PersistenceMixin,
 ):
     """Main daemon class for continuous agent operation.
 
@@ -182,7 +184,7 @@ class AgentDaemon(
         # experiment registry.
         self._harness_lock = asyncio.Lock()
 
-        # Structured run log (workspace/logs/daemon.jsonl) — the audit spine
+        # Structured run log (.bbs/runlog.jsonl) — the audit spine
         from lrd.runtime.audit import AuditLog
 
         self._audit = AuditLog(self.data_path)
@@ -225,6 +227,7 @@ class AgentDaemon(
         # catches the instance that has gone quiet.
         self._last_evolution_review = 0.0
         self._last_notify = 0.0
+        self._last_state_snapshot: float = 0.0
         # An executor that cannot start drains the queue at seconds a task:
         # measured, 54 tasks and a dozen evolution proposals spent in two
         # minutes on a missing API key, every one recorded as a failure.
@@ -383,6 +386,17 @@ class AgentDaemon(
 
             warn(f"Re-queued {len(stale)} task(s) orphaned in 'running' by a previous daemon")
 
+        # Memory and state as branches of the instance repo. An instance made
+        # before that is migrated here, while this daemon holds it: standalone
+        # repos join with their history, and state left in the workspace (the
+        # run log, the experiment registry, probation, a dream's trial) moves
+        # onto the state branch.
+        from lrd.capabilities.memory import ensure_repo
+        from lrd.core import staterepo
+
+        ensure_repo(self.data_path, migrate=True)
+        staterepo.ensure(self.data_path, migrate=True)
+
         # The commit index, rebuilt on startup exactly as its module says it
         # is. It never was: nothing called `rebuild_index`, so `index.json`
         # was never written and `lrd status` reported "Index: 0 entries"
@@ -432,6 +446,8 @@ class AgentDaemon(
                 ):
                     self._last_notify = time.monotonic()
                     await self._guarded("notifications", self._notify)
+
+                await self._guarded("state snapshot", self._maybe_snapshot_state)
 
                 # Ripe experiments are reviewed on the tick, not only when a
                 # task finishes. Reviewing from `_process_result` alone meant
@@ -666,6 +682,11 @@ class AgentDaemon(
                 await connector.stop()
             except Exception as e:
                 print(f"Warning: Error stopping connector {connector.name}: {e}")
+
+        # The last word on the board: whatever the final tasks wrote.
+        await self._guarded(
+            "state snapshot", functools.partial(self._maybe_snapshot_state, force=True)
+        )
 
         print(f"Daemon stopped. Goals processed: {self._goals_processed}")
 

@@ -28,6 +28,15 @@ from typing import Any
 
 def _writables(data_path: Path, extra: list[str] | None) -> list[str]:
     paths = [str(data_path), *(extra or []), "/tmp", "/private/tmp"]
+    # Memory is a worktree of the instance repo, and a commit in a worktree
+    # writes the shared object store and refs. Without this a confined
+    # `lrd memory add` or dream cannot commit. It also lets a task write the
+    # harness branch's history, which it could already bypass by editing the
+    # harness files in the data directory.
+    from lrd.core import instance_repo
+
+    if instance_repo.is_worktree(data_path / "memory") and (home := instance_repo.root(data_path)):
+        paths.append(str(home / ".git"))
     if tmpdir := os.environ.get("TMPDIR"):
         paths.append(tmpdir)
     return [str(Path(p).expanduser()) for p in paths if str(p).strip()]
@@ -53,6 +62,9 @@ def build_settings(
     filesystem["denyWrite"] = [
         *(filesystem.get("denyWrite") or []),
         *(str(data_path / ".bbs" / name) for name in ("trust.json", "people.json")),
+        # The state worktree's link to its repo: repointed, the next
+        # snapshot would commit the board somewhere else.
+        str(data_path / ".bbs" / ".git"),
     ]
     return rendered
 

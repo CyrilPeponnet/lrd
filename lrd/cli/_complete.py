@@ -138,7 +138,7 @@ def experiment_names(parsed_args: Any) -> Iterable[str]:
     """
     import json
 
-    registry = _data_path(parsed_args) / "workspace" / "evolution" / "experiments.json"
+    registry = _data_path(parsed_args) / ".bbs" / "evolution" / "experiments.json"
     if not registry.is_file():
         return []
     return list(json.loads(registry.read_text()) or {})

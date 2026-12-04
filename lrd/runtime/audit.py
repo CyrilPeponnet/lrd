@@ -1,11 +1,11 @@
 """Audit trail: the daemon's structured run log and normalized transcripts.
 
-Two artifacts, both in the ephemeral workspace, never committed:
+Two artifacts:
 
-- ``workspace/logs/daemon.jsonl`` — one line per lifecycle event (task start,
+- ``.bbs/runlog.jsonl``, in the state repo (``core/staterepo.py``) — one line per lifecycle event (task start,
   gate attempt, deliverable check, outcome, evaluation, verdicts, ...).
   Machine-readable, greppable by task id, survives daemon restarts.
-- ``workspace/transcripts/<task-id>.jsonl`` — the executor's run normalized
+- ``workspace/transcripts/<task-id>.jsonl``, in the uncommitted workspace — the executor's run normalized
   into TranscriptEvents (turns, tool calls, results), executor-agnostic.
   The adapter's raw stream sits beside it as ``<task-id>.json``.
 
@@ -40,7 +40,7 @@ def read_events(data_path: str | Path, event: str | None = None) -> list[dict[st
 
 def read_task_events(data_path: str | Path, task_id: str) -> list[dict[str, Any]]:
     """All run-log events for a task (including its gate retries), in order."""
-    path = Path(data_path) / "workspace" / "logs" / "daemon.jsonl"
+    path = runlog.path(data_path)
     if not path.exists():
         return []
     events: list[dict[str, Any]] = []

@@ -155,7 +155,8 @@ The design is `docs/DESIGN.md`, "Memory".
   `- <lesson> [source: task:<id>; added: <date>]`, optionally with `pin: true` /
   `seen: <n>`. A re-learned fact bumps `seen` on the existing entry and adds the
   new source rather than becoming a duplicate (keyword Jaccard ≥ 0.3).
-- **No events in memory.** Run history lives in the run log (`core/runlog.py`),
+- **No events in memory.** Run history lives in the run log (`core/runlog.py`,
+  `.bbs/runlog.jsonl` on the `state` branch),
   transcripts and results.
 - **Runs do not write notes.** `lrd memory add` is for what a person asked to
   remember. Everything else is the job of dreaming.
@@ -309,8 +310,9 @@ enforcement. The daemon banner says which mode is running.
   string or list selects another wrapper. LRD validates none of it.
 - LRD **adds** to `allowWrite`: the data dir, the target repo, temp dirs, each
   profile's executor config dir, and the framework's `.git` when
-  `enable_self_repair` is on. It **adds** to `denyWrite`: `.bbs/trust.json` and
-  `.bbs/people.json`.
+  `enable_self_repair` is on. It **adds** to `denyWrite`: `.bbs/trust.json`,
+  `.bbs/people.json` and `.bbs/.git`. When memory is a worktree it adds the
+  instance's `.git` to `allowWrite`, so a confined commit to memory works.
 - At startup the daemon probes the wrapper with `true` and refuses to start,
   printing the runtime's own error, if the wrapper fails.
 - **Reads are allowed everywhere until denied.** To separate instances on one
@@ -372,13 +374,23 @@ authenticated. There is no Anthropic SDK dependency. Optional dependencies are
 
 ## Data directory
 
+An instance is **one git repository**. The harness is `main` (the instance
+root), and memory and state are orphan branches checked out as worktrees
+(`core/instance_repo.py`). Each has its own index, so their commits never
+contend and never mix. A `data/` outside any repo keeps standalone repos (most
+tests). Migration from standalone repos runs only at daemon start
+(`migrate=True`), never from a CLI call. Writers to `.bbs/` don't commit; they
+write atomically (`staterepo.write_atomic`) and the daemon snapshots `state`
+every 30s and on shutdown.
+
 ```
 data/
 ├── agent.md         # identity, persona, offers, tools:
-├── memory/          # git repo: MEMORY.md, procedures/, world/
+├── memory/          # `memory` branch worktree: MEMORY.md, procedures/, world/
 ├── skills/          # core/, domain/
 ├── policies/        # Tier 1 Rego bundle
-├── workspace/       # per-task worktrees, transcripts, logs/daemon.jsonl
-├── .bbs/            # task board, trust.json, people.json
+├── workspace/       # per-task worktrees, transcripts (gitignored)
+├── .bbs/            # `state` branch worktree: board, trust, people, runlog.jsonl,
+│                    #   evolution/ (experiments, probation), dreams/, surfaces/
 └── private/keys/    # SSH keys (gitignored)
 ```

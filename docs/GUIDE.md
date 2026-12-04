@@ -121,7 +121,7 @@ cd calc-agent
 ```
 
 You now have an instance: its own git repo holding `data/agent.md` (identity),
-`data/skills/` (capabilities), `data/memory/` (a nested git repo for knowledge), and
+`data/skills/` (capabilities), `data/memory/` (its `memory` branch, for knowledge), and
 `config.yaml`. **The instance is not the code it works on** — it is the agent's brain,
 sitting beside the repo it manages.
 
@@ -251,7 +251,7 @@ python -m lrd bbs tasks show <task-id> --transcript
 ### 3.9 See what it remembers
 
 Runs don't write memory; a run's history is its result, transcript and run log. Memory
-is the small set of lessons every run is given, in its own git repo:
+is the small set of lessons every run is given, on its own branch of the instance repo:
 
 ```bash
 python -m lrd memory index                        # MEMORY.md — what every run sees
@@ -428,7 +428,7 @@ memory.
 
 ### Memory
 
-Memory is a git repo with an index and two areas:
+Memory is a branch of the instance repo with an index and two areas:
 
 ```
 data/memory/
@@ -659,7 +659,7 @@ Design: [DESIGN.md](DESIGN.md#fleet).
 ### Dreaming
 
 Off by default (`dream_every: 0`); `lrd memory dream` queues one by hand. A dream is an
-ordinary goal on a worktree of the memory repo (`workspace/memory-jobs/`) that rewrites
+ordinary goal on a worktree of the memory branch (`workspace/memory-jobs/`) that rewrites
 memory from recent transcripts. It merges only after two gates:
 
 1. **Admission** — the result is well-formed, no pinned entry is lost, and no entry a run
@@ -724,9 +724,11 @@ claims (a task that legitimately needs no change records an empty `chore:` commi
 
 ### Audit trail
 
-The **durable record** is the task board (`.bbs/`: each task, its result and
-evaluation). Underneath, uncommitted in `data/workspace/`: a **structured run log** (`logs/daemon.jsonl`, one line per lifecycle
-event) and **transcripts** in two forms — the adapter's raw stream and a normalized,
+The **durable record** is `.bbs/`, the instance repo's `state` branch: each
+task, its result and evaluation, the trust and people files, and the **structured run
+log** (`runlog.jsonl`, one line per lifecycle event). The daemon commits it every 30
+seconds when something changed, and once more on shutdown. Uncommitted, in
+`data/workspace/`: **transcripts** in two forms — the adapter's raw stream and a normalized,
 executor-agnostic turn-by-turn trace. `lrd bbs tasks show [--transcript]` stitches them;
 `lrd bbs tasks stats` aggregates tokens, cost and tool calls per executor.
 
@@ -953,20 +955,21 @@ my-agent/                     # the instance repo — this is what evolves
 └── data/
     ├── agent.md              # identity and persona
     ├── skills/               # SKILL.md capabilities
-    ├── memory/               # nested git repo: MEMORY.md, procedures/, world/
+    ├── memory/               # `memory` branch worktree: MEMORY.md, procedures/, world/
     ├── policies/             # Tier 1 decision rules (Rego bundle)
-    ├── .bbs/                 # task board: tasks/{pending,approved,running,completed}
+    ├── .bbs/                 # `state` branch worktree: board, trust, people, runlog.jsonl
     ├── private/keys/         # Ed25519 identity (gitignored)
     └── workspace/            # ephemeral, gitignored
         ├── tasks/<id>/       # per-task working dir (or target-repo worktree)
         ├── transcripts/      # raw + normalized execution traces
-        ├── logs/daemon.jsonl # structured run log
         ├── memory-jobs/      # dream worktrees
         └── evolution/        # experiment registry + worktrees
 ```
 
-Two repos, two speeds: the **instance repo** (harness) changes through gated evolution
-branches; the **memory repo** changes through cheap continuous commits.
+One repo, three branches, three speeds: `main` (the harness) changes through gated
+evolution branches; `memory` changes through cheap continuous commits; `state`
+(`.bbs/`) is snapshotted by the daemon on a cadence. The branches share no history, and
+each is checked out as a worktree at the path shown above.
 
 ---
 

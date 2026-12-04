@@ -72,8 +72,9 @@ class State:
         return cls()
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.__dict__, indent=2))
+        from lrd.core.staterepo import write_atomic
+
+        write_atomic(path, json.dumps(self.__dict__, indent=2))
 
 
 class Bridge:

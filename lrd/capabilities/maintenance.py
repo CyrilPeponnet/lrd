@@ -108,7 +108,9 @@ class Trial:
 
 
 def _trial_file(data_path: Path) -> Path:
-    return _jobs_root(data_path) / "trial.json"
+    # In the state repo, not beside the job worktrees: losing it forgets a
+    # trial while its branch lives on.
+    return Path(data_path) / ".bbs" / "dreams" / "trial.json"
 
 
 def load_trial(data_path: str | Path) -> Trial | None:
@@ -146,7 +148,9 @@ def _open_trial(
     ).returncode:
         return Result.fail(f"could not move the dream's worktree to {target}")
     trial = Trial(name=name, worktree=target, pairs=pairs, admission=admission.summary())
-    _trial_file(data_path).write_text(json.dumps(trial.to_dict(), indent=2))
+    from lrd.core.staterepo import write_atomic
+
+    write_atomic(_trial_file(data_path), json.dumps(trial.to_dict(), indent=2))
     return Result.ok(trial)
 
 

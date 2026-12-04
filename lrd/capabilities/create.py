@@ -593,6 +593,8 @@ def _create_data_structure(data_path: Path) -> None:
         "/memory/\n"
         "# Workspace is ephemeral (task dirs, transcripts, job worktrees)\n"
         "/workspace/\n"
+        "# The board, trust, people and run log are their own git repo\n"
+        "/.bbs/\n"
     )
 
 
@@ -706,6 +708,11 @@ def _init_bbs(
             granted_by="genesis",
             note="Internal scheduled tasks - auto-approve",
         )
+
+        from lrd.core import staterepo
+
+        staterepo.ensure(data_path)
+        staterepo.snapshot(data_path, "init: state")
 
     except Exception:
         # BBS initialization is optional - don't fail creation

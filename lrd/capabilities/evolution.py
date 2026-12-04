@@ -456,7 +456,7 @@ class Watch:
 
 
 def _watches_path(data_path: Path) -> Path:
-    return Path(data_path) / "workspace" / "evolution" / "watches.json"
+    return Path(data_path) / ".bbs" / "evolution" / "watches.json"
 
 
 def load_watches(data_path: str | Path) -> dict[str, Watch]:
@@ -481,11 +481,13 @@ def save_watches(data_path: str | Path, watches: dict[str, Watch]) -> None:
     """Persist the probation list."""
     path = _watches_path(Path(data_path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({n: asdict(w) for n, w in watches.items()}, indent=2))
+    from lrd.core.staterepo import write_atomic
+
+    write_atomic(path, json.dumps({n: asdict(w) for n, w in watches.items()}, indent=2))
 
 
 def _registry_path(data_path: Path) -> Path:
-    return data_path / "workspace" / "evolution" / "experiments.json"
+    return data_path / ".bbs" / "evolution" / "experiments.json"
 
 
 def _worktrees_root(data_path: Path) -> Path:
@@ -519,7 +521,9 @@ def load_experiments(data_path: str | Path) -> dict[str, Experiment]:
 def save_experiments(data_path: str | Path, experiments: dict[str, Experiment]) -> None:
     path = _registry_path(Path(data_path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({n: asdict(e) for n, e in experiments.items()}, indent=2))
+    from lrd.core.staterepo import write_atomic
+
+    write_atomic(path, json.dumps({n: asdict(e) for n, e in experiments.items()}, indent=2))
 
 
 # --- Instance repo discovery and the immutable-base boundary ---
@@ -527,10 +531,9 @@ def save_experiments(data_path: str | Path, experiments: dict[str, Experiment]) 
 
 def instance_root(data_path: str | Path) -> Path | None:
     """Root of the git repo enclosing the data dir (the instance repo)."""
-    result = git._run_git("rev-parse", "--show-toplevel", cwd=data_path, check=False)
-    if result.returncode != 0:
-        return None
-    return Path(result.stdout.strip())
+    from lrd.core import instance_repo
+
+    return instance_repo.root(data_path)
 
 
 def allowed_harness_paths(root: Path, data_path: Path) -> tuple[str, ...]:

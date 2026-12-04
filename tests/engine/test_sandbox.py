@@ -85,7 +85,8 @@ class TestSettings:
 
     def test_nothing_else_is_touched(self, tmp_path: Path) -> None:
         """allowWrite gains LRD's paths and denyWrite the two files that say who
-        may do what (trust, people); every other list is the operator's."""
+        may do what (trust, people) plus the state repo's history; every other
+        list is the operator's."""
         out = build_settings(
             {"filesystem": {"denyRead": ["~/.ssh"], "denyWrite": [".env"]}}, tmp_path
         )
@@ -95,6 +96,7 @@ class TestSettings:
             ".env",
             str(tmp_path / ".bbs" / "trust.json"),
             str(tmp_path / ".bbs" / "people.json"),
+            str(tmp_path / ".bbs" / ".git"),
         ]
 
 

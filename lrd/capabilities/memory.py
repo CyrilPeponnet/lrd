@@ -120,6 +120,10 @@ class Entry:
         return cls(text=body, file=file, sources=sources, meta=meta, line=line)
 
 
+#: The instance repo branch memory lives on (`core/instance_repo.py`).
+BRANCH = "memory"
+
+
 def root(data_path: str | Path) -> Path:
     return Path(data_path) / "memory"
 
@@ -388,12 +392,15 @@ def format_memory_commit(
     return message
 
 
-def ensure_repo(data_path: str | Path) -> Path:
-    """The memory repo, created with an empty index if it does not exist."""
-    base = root(data_path)
-    base.mkdir(parents=True, exist_ok=True)
-    if not (base / ".git").exists():
-        git.init(base)
+def ensure_repo(data_path: str | Path, migrate: bool = False) -> Path:
+    """The memory worktree (`memory` branch), created with an empty index if missing.
+
+    `migrate` folds a standalone memory repo into the instance repo; see
+    `core/instance_repo.attach`.
+    """
+    from lrd.core import instance_repo
+
+    base = instance_repo.attach(data_path, "memory", BRANCH, migrate=migrate)
     ignore_strays(base)
     index = base / INDEX
     if not index.exists():
@@ -407,9 +414,17 @@ STRAY_PATTERNS = ("/*.md", f"!/{INDEX}")
 
 
 def ignore_strays(base: Path) -> None:
-    """Keep executor scratch files out of memory's history (via .git/info/exclude)."""
-    exclude = base / ".git" / "info" / "exclude"
-    if not (base / ".git").is_dir():
+    """Keep executor scratch files out of memory's history.
+
+    A standalone repo uses `.git/info/exclude`. A worktree cannot: its
+    exclude file is shared with the harness branch, where `/*.md` would hide
+    the instance's README. It gets a tracked `.gitignore` instead.
+    """
+    if (base / ".git").is_file():
+        exclude = base / ".gitignore"
+    elif (base / ".git").is_dir():
+        exclude = base / ".git" / "info" / "exclude"
+    else:
         return
     exclude.parent.mkdir(parents=True, exist_ok=True)
     text = exclude.read_text() if exclude.exists() else ""

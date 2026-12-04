@@ -17,6 +17,7 @@ LRD is **alpha**: built, tested and running, but not yet proven at scale.
 | Fleet           | Cards, offers, ledger, delegation with parking                          |
 | People          | `lrd people`, `lrd ask`, inbox, HTTP gateway                            |
 | Tools           | `lrd tui`, `lrd survey`, vault                                          |
+| One repo        | Harness, memory and state as branches; state snapshotted every 30 s     |
 
 ## Built, off by default
 
@@ -34,6 +35,10 @@ LRD is **alpha**: built, tested and running, but not yet proven at scale.
 
 ### Build
 
+- **Portability**: an instance is a git URL plus 24 words (see
+  [DESIGN.md, "Portability"](DESIGN.md#portability)). One repository with
+  `main`, `memory` and `state` branches is built; next come the instance remote with a debounced push, `lrd clone` with the
+  config split and `daemon --stop`, and the lease.
 - **Control center:** confirm-before-run, reopen, reminders, and stopping a run
   in progress. `stop` only cancels queued or parked work today.
 - **A daily idle dream.** Today only the goal-count cadence exists.

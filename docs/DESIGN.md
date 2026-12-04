@@ -13,8 +13,10 @@ it behaves as it does.
 - **A claim is checked by something that cannot be talked round.** A task is done
   when its verifier passes, not when the agent says so. A defect exists when its
   reproduction fails. A harness change is better when a paired measurement says so.
-- **Everything lives in git.** Memory, harness changes and decisions can all be
-  read, blamed and reverted.
+- **Everything lives in git.** An instance is one repository: the harness,
+  memory and state (the task board and the run log) are each a branch of it, so
+  what an instance knows and decides can be read, blamed and reverted. Only
+  transcripts and worktrees are left out.
 - **Prompt size is the main cost.** The system prompt is re-sent on every turn of
   every task, and prefill outweighs generation by roughly 259 to 1. Always-on text
   stays small and in a stable order, because a stable prefix is served from cache.
@@ -87,7 +89,7 @@ checks `done` against the deliverable.
 
 ## Memory
 
-Memory is a git repository with an index and two areas:
+Memory is the instance repo's `memory` branch, with an index and two areas:
 
 ```
 memory/
@@ -239,7 +241,11 @@ By default the executor runs with the user's full rights. `daemon.sandbox` wraps
 every executor in a runtime such as `srt`, with settings passed through verbatim.
 LRD adds only what it knows: its own data directory, the target repository and
 each executor's config directory to `allowWrite`, and the trust and people files
-to `denyWrite`.
+and the state worktree's link to its repository to `denyWrite`. Memory is a
+worktree of the instance repo, so when it is, the instance's `.git` is writable
+too: a confined `lrd memory add` or dream must be able to commit. That also lets
+a task write the harness history, which confinement never protected: the
+harness files themselves sit in the writable data directory.
 
 Reads are allowed everywhere until denied. Instances that share a host can
 therefore read each other's memory unless each one's `denyRead` names the others,
@@ -247,6 +253,87 @@ plus `~/.ssh`, `~/.aws` and every agent harness's transcript directory. This was
 measured: a confined instance answered a question about a private service by
 reading a sibling's memory, and in another run by finding the session transcript
 that launched the service.
+
+## Portability
+
+An instance should be able to move to another host without anyone copying files.
+The aim is that **an instance is a git URL plus 24 words**: the URL holds its
+state, and the mnemonic re-derives its keys (`lrd vault`).
+
+### What an instance is made of
+
+| Part                      | Where                            | Travels                                    |
+| ------------------------- | -------------------------------- | ------------------------------------------ |
+| Harness                   | the instance root                | yes, branch `main`, plus `evolve/*`        |
+| Memory                    | `data/memory/`                   | yes, branch `memory`                       |
+| Board, trust, people, log | `data/.bbs/`                     | yes, branch `state`                        |
+| Transcripts               | `data/workspace/transcripts/`    | the working set only, branch `transcripts` |
+| Keys                      | `data/private/keys/`             | no: re-derived from the mnemonic           |
+| Executor login            | the executor's config dir        | no: each host logs in once                 |
+| Worktrees, locks          | `data/workspace/`, `.bbs/locks/` | no: host-local by definition               |
+| Deliverables              | `lrd/<task-id>` branches         | pushed to the target repo's own remote     |
+
+### One repository, one branch per history
+
+The harness, memory and state change at different speeds and through different
+gates: the harness through gated `evolve/*` branches and probation, memory
+through many small commits and dream trials, state through snapshots. On one
+branch they would mix: a snapshot would sweep the board into a harness commit,
+an evolution arm would carry memory with it, and a probation revert could roll
+memory back. So each is an **orphan branch** of the instance repo, with no
+common ancestor, checked out as a **worktree** where the code has always looked
+for it:
+
+```
+my-agent/.git
+├── main     → my-agent/              agent.md, skills/, policies/, config.yaml
+├── memory   → my-agent/data/memory/  MEMORY.md, procedures/, world/
+└── state    → my-agent/data/.bbs/    tasks/, results/, trust, people, runlog.jsonl,
+                                      evolution/, dreams/, surfaces/
+```
+
+Each worktree has its own index and HEAD, so a memory commit, a state snapshot
+and a harness merge never contend for one lock. One clone and one push move the
+whole instance. An instance made before this layout is migrated when its daemon
+starts: a standalone memory repo joins with its history (its old directory is
+kept under `workspace/migrated/`), and state that used to sit in the gitignored
+workspace moves onto `state`. That state includes the run log, which evolution,
+policy replay, forgetting and the survey all read, plus the running experiment,
+merges on probation and a dream's trial.
+
+Writers to `state` never commit. The daemon, the CLI and the gateway all write
+the board, and each write is an atomic rename, so a snapshot sees every file
+either before or after a write. The daemon commits `state` every 30 seconds
+when something changed, and once more on shutdown.
+
+### Transcripts are a working set
+
+Transcripts are read back for a short time only: triage reads a failed run's
+transcript minutes after it fails, a parked task's resume reads its own for as
+long as it is parked, and dreaming and the survey read recent runs. What a run
+did with memory and how many tool calls it took are copied into the run log as
+the run ends. So the transcripts that travel are those of parked tasks plus the
+last few hundred runs, as a snapshot with no history: each push replaces the
+`transcripts` branch with a fresh orphan commit, force-pushed. Older transcripts stay on the host they ran on.
+
+Transcripts are the most sensitive data an instance holds: every file it read
+and every command it ran. The instance remote must be private, and it is never
+the fleet remote, which peers read.
+
+### Moving
+
+- **Push.** The daemon pushes `main`, `memory`, `state`, `transcripts` and the
+  `evolve/*` and `archive/*` branches to the instance remote 30 seconds after
+  the last state commit, at most 5 minutes apart under steady load, and once more
+  on shutdown. Debouncing keeps a busy instance from pushing on every task.
+- **Lease.** One daemon runs an instance. A lease ref on the remote names the
+  host and an expiry, renewed by compare-and-swap push. A second host refuses to
+  start while the lease is live, unless told `--take-over`.
+- **Clone.** `lrd clone <url>` is a `git clone` plus the two worktrees. It asks
+  for the mnemonic, rebuilds the keys and re-queues what was running. Config is split in two: `config.yaml`
+  travels, `config.local.yaml` (paths, sandbox, executor binaries) does not.
+- **Stop.** `lrd daemon --stop` drains, snapshots, pushes and releases the lease,
+  so the next host starts from exactly where this one stopped.
 
 ## What LRD does not build
 

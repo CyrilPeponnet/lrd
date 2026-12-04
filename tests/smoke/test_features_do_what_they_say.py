@@ -34,6 +34,21 @@ class TestInstanceCreation:
         for expected in ("data/agent.md", "config.yaml", "lineage.yaml", "data/memory"):
             assert (instance / expected).exists(), expected
 
+    def test_the_board_is_its_own_repo_with_history(self, lrd, instance: Path) -> None:
+        # Catches: the board outside any git history, lost with the host.
+        import subprocess
+
+        board = instance / "data" / ".bbs"
+        lrd("bbs", "submit", str(instance / "data"), "remember me")
+        from lrd.core import staterepo
+
+        assert staterepo.snapshot(instance / "data").value
+        tracked = subprocess.run(
+            ["git", "ls-files", "tasks"], cwd=board, capture_output=True, text=True
+        ).stdout
+        assert "tasks/pending/" in tracked
+        assert "/.bbs/" in (instance / "data" / ".gitignore").read_text().splitlines()
+
     def test_the_agent_has_an_identity_it_can_sign_with(self, instance: Path) -> None:
         from lrd.identity.agent import load_agent
 

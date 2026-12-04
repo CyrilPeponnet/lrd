@@ -1,4 +1,4 @@
-"""The run log: one JSON line per lifecycle event, in the ephemeral workspace.
+"""The run log: one JSON line per lifecycle event, in the state repo (`core/staterepo.py`).
 
 Here rather than in `runtime/audit.py` so layers below the runtime can record
 a decision without importing upward — an evolution verdict is history, and
@@ -12,7 +12,7 @@ from typing import Any
 
 
 def path(data_path: str | Path) -> Path:
-    return Path(data_path) / "workspace" / "logs" / "daemon.jsonl"
+    return Path(data_path) / ".bbs" / "runlog.jsonl"
 
 
 def append(data_path: str | Path, event: str, task_id: str = "", **fields: Any) -> None:
