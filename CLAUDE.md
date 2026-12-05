@@ -156,7 +156,7 @@ The design is `docs/DESIGN.md`, "Memory".
   `seen: <n>`. A re-learned fact bumps `seen` on the existing entry and adds the
   new source rather than becoming a duplicate (keyword Jaccard ≥ 0.3).
 - **No events in memory.** Run history lives in the run log (`core/runlog.py`,
-  `.bbs/runlog.jsonl` on the `state` branch),
+  `.bbs/runlog/<day>.jsonl` on the `state` branch),
   transcripts and results.
 - **Runs do not write notes.** `lrd memory add` is for what a person asked to
   remember. Everything else is the job of dreaming.
@@ -311,8 +311,10 @@ enforcement. The daemon banner says which mode is running.
 - LRD **adds** to `allowWrite`: the data dir, the target repo, temp dirs, each
   profile's executor config dir, and the framework's `.git` when
   `enable_self_repair` is on. It **adds** to `denyWrite`: `.bbs/trust.json`,
-  `.bbs/people.json` and `.bbs/.git`. When memory is a worktree it adds the
-  instance's `.git` to `allowWrite`, so a confined commit to memory works.
+  `.bbs/people.json`, and the git paths that reach outside the sandbox
+  (`.git/config`, `hooks`, `info`, the state worktree's gitdir;
+  `sandbox._git_control`). When memory is a worktree it adds the instance's
+  `.git` to `allowWrite`, so a confined commit to memory works.
 - At startup the daemon probes the wrapper with `true` and refuses to start,
   printing the runtime's own error, if the wrapper fails.
 - **Reads are allowed everywhere until denied.** To separate instances on one
@@ -377,11 +379,14 @@ authenticated. There is no Anthropic SDK dependency. Optional dependencies are
 An instance is **one git repository**. The harness is `main` (the instance
 root), and memory and state are orphan branches checked out as worktrees
 (`core/instance_repo.py`). Each has its own index, so their commits never
-contend and never mix. A `data/` outside any repo keeps standalone repos (most
-tests). Migration from standalone repos runs only at daemon start
-(`migrate=True`), never from a CLI call. Writers to `.bbs/` don't commit; they
-write atomically (`staterepo.write_atomic`) and the daemon snapshots `state`
-every 30s and on shutdown. With `daemon.instance_remote`, every branch is
+contend and never mix. A `data/` outside any repo, or one its repo ignores
+(a dev instance in the framework checkout), keeps standalone repos. Worktrees
+are added by `lrd create`/`lrd clone` before anything writes there; `attach`
+refuses a non-empty directory rather than move or overwrite it. There is no
+migration from older layouts. Writers to `.bbs/` don't commit; they replace
+files atomically (`staterepo.write_atomic`, and `move_task` renames) and the
+daemon snapshots `state` every 30s and on shutdown. The run log is one file
+per day, so a snapshot re-stores only today's. With `daemon.instance_remote`, every branch is
 pushed on a debounce (`core/instance_remote.py`: 30s quiet, 5 min ceiling,
 and on shutdown; `lrd push` by hand). `main`/`memory`/`state` are never
 force-pushed. Don't write a run-log event on a successful push: the run log
@@ -406,7 +411,7 @@ data/
 ├── skills/          # core/, domain/
 ├── policies/        # Tier 1 Rego bundle
 ├── workspace/       # per-task worktrees, transcripts (gitignored)
-├── .bbs/            # `state` branch worktree: board, trust, people, runlog.jsonl,
+├── .bbs/            # `state` branch worktree: board, trust, people, runlog/,
 │                    #   evolution/ (experiments, probation), dreams/, surfaces/
 └── private/keys/    # SSH keys (gitignored)
 ```

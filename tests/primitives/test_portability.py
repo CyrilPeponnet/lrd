@@ -102,6 +102,23 @@ class TestIdentityInTheVault:
 
         assert not result.success and not keyring.key_path(data, "a-01").exists()
 
+    def test_a_stale_vault_key_never_replaces_a_working_one(self, tmp_path: Path) -> None:
+        from lrd.identity import keyring
+        from lrd.identity.signing import generate_keypair
+
+        data, mnemonic, _ = self._instance(tmp_path)
+        keyring.backup(data, "a-01", mnemonic)  # the vault now holds this key...
+        key = keyring.key_path(data, "a-01")
+        key.unlink()
+        key.with_name(key.name + ".pub").unlink()
+        generate_keypair(key)  # ...and the host has since rotated to another
+        working = key.read_text()
+
+        result = keyring.restore(data, "a-01", "", mnemonic)
+
+        assert not result.success
+        assert key.read_text() == working
+
     def test_wrong_words_open_nothing(self, tmp_path: Path) -> None:
         from lrd.core.vault import generate_mnemonic
         from lrd.identity import keyring
@@ -141,3 +158,29 @@ class TestUnpushed:
         git(home, "push", "-q", str(remote), "main")
 
         assert instance_remote.unpushed(home, str(remote)).value == ["memory"]
+
+
+class TestClone:
+    def test_a_failed_clone_leaves_nothing_behind_and_can_be_retried(self, tmp_path: Path) -> None:
+        """Catches: a half-made directory that makes every retry fail with "not empty"."""
+        from lrd.capabilities.portability import clone_instance
+
+        remote = tmp_path / "plain.git"
+        work = tmp_path / "plain"
+        work.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, check=True)
+        (work / "data").mkdir()
+        (work / "data" / "agent.md").write_text("---\nname: a-01\n---\n")
+        subprocess.run(["git", "add", "-A"], cwd=work, check=True)
+        subprocess.run(
+            ["git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "x"],
+            cwd=work,
+            check=True,
+        )
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(remote)], check=True)
+        target = tmp_path / "here"
+
+        result = clone_instance(str(remote), target, None)
+
+        assert not result.success  # no memory or state branch: not an instance remote
+        assert not target.exists()

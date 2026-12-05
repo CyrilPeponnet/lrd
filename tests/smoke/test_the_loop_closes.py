@@ -23,6 +23,7 @@ import pytest
 import yaml
 
 from lrd.__main__ import main
+from lrd.core import runlog
 
 #: A model that does the work and then judges it. It tells the two apart by
 #: looking for the evaluation prompt's own heading, which is as much protocol
@@ -167,8 +168,7 @@ class TestTheLoopCloses:
         _submit(scripted, "write delivered.txt")
         _daemon(scripted)
 
-        log = scripted / "data" / ".bbs" / "runlog.jsonl"
-        rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+        rows = runlog.records(scripted / "data")
         evaluations = [r for r in rows if r.get("event") == "evaluation"]
         assert evaluations, "nothing recorded an evaluation"
         assert evaluations[-1]["score"] == 1.0

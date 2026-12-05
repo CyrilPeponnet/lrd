@@ -452,7 +452,10 @@ def write_tree(files: dict[str, str], cwd: str | Path) -> str:
     Returns:
         The tree's object id.
     """
-    index = Path(cwd) / f"lrd-index-{os.getpid()}"
+    # Inside the git directory, never the working tree: a crash between here
+    # and the `finally` would otherwise leave a stray file on the branch.
+    gitdir = _run_git("rev-parse", "--absolute-git-dir", cwd=cwd).stdout.strip()
+    index = Path(gitdir) / f"lrd-index-{os.getpid()}"
     env = {"GIT_INDEX_FILE": str(index)}
     try:
         for path, content in sorted(files.items()):

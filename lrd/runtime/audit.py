@@ -2,7 +2,7 @@
 
 Two artifacts:
 
-- ``.bbs/runlog.jsonl``, in the state repo (``core/staterepo.py``) — one line per lifecycle event (task start,
+- ``.bbs/runlog/<day>.jsonl``, in the state repo (``core/staterepo.py``) — one line per lifecycle event (task start,
   gate attempt, deliverable check, outcome, evaluation, verdicts, ...).
   Machine-readable, greppable by task id, survives daemon restarts.
 - ``workspace/transcripts/<task-id>.jsonl``, in the uncommitted workspace — the executor's run normalized
@@ -26,7 +26,6 @@ class AuditLog:
 
     def __init__(self, data_path: str | Path):
         self.data_path = Path(data_path)
-        self.path = runlog.path(data_path)
 
     def log(self, event: str, task_id: str = "", **fields: Any) -> None:
         """Append one event. Never raises — auditing must not break the run."""
@@ -40,18 +39,7 @@ def read_events(data_path: str | Path, event: str | None = None) -> list[dict[st
 
 def read_task_events(data_path: str | Path, task_id: str) -> list[dict[str, Any]]:
     """All run-log events for a task (including its gate retries), in order."""
-    path = runlog.path(data_path)
-    if not path.exists():
-        return []
-    events: list[dict[str, Any]] = []
-    for line in path.read_text().splitlines():
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if str(record.get("task_id", "")).startswith(task_id):
-            events.append(record)
-    return events
+    return [r for r in runlog.records(data_path) if str(r.get("task_id", "")).startswith(task_id)]
 
 
 def transcript_events_path(data_path: str | Path, task_id: str) -> Path:

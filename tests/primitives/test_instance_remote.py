@@ -129,6 +129,16 @@ class TestPush:
         assert not result.success and "another host" in (result.error or "")
         assert _git(bare, "log", "-1", "--format=%s", "main") == "elsewhere"
 
+    def test_a_server_refusal_is_not_another_host(self, instance: Path, bare: Path) -> None:
+        hook = bare / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'quota exceeded' >&2\nexit 1\n")
+        hook.chmod(0o755)
+
+        result = instance_remote.push(instance.parent, str(bare))
+
+        assert not result.success
+        assert not (result.error or "").startswith(instance_remote.SUPERSEDED)
+
 
 class TestTranscripts:
     def test_a_snapshot_with_no_history(self, instance: Path, bare: Path) -> None:

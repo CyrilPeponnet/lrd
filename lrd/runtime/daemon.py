@@ -184,7 +184,7 @@ class AgentDaemon(
         # experiment registry.
         self._harness_lock = asyncio.Lock()
 
-        # Structured run log (.bbs/runlog.jsonl) — the audit spine
+        # Structured run log (.bbs/runlog/<day>.jsonl) — the audit spine
         from lrd.runtime.audit import AuditLog
 
         self._audit = AuditLog(self.data_path)
@@ -377,8 +377,8 @@ class AgentDaemon(
             )
             return
 
-        # Before anything is re-queued or migrated: a copy the instance has
-        # moved on from must not touch its board at all.
+        # Before anything is re-queued: a copy the instance has moved on from
+        # must not touch its board at all.
         if problem := await asyncio.to_thread(self._refuses_stale_start):
             print(problem)
             lock.close()
@@ -399,20 +399,13 @@ class AgentDaemon(
 
             warn(f"Re-queued {len(stale)} task(s) orphaned in 'running' by a previous daemon")
 
-        # Memory and state as branches of the instance repo. An instance made
-        # before that is migrated here, while this daemon holds it: standalone
-        # repos join with their history, and state left in the workspace (the
-        # run log, the experiment registry, probation, a dream's trial) moves
-        # onto the state branch.
+        # Memory and state worktrees, checked (and re-linked if the instance
+        # was copied) before anything commits to them.
         from lrd.capabilities.memory import ensure_repo
         from lrd.core import staterepo
 
-        ensure_repo(self.data_path, migrate=True)
-        staterepo.ensure(self.data_path, migrate=True)
-        from lrd.core import instance_repo
-
-        if home := instance_repo.root(self.data_path):
-            instance_repo.exclude_host_files(home)
+        ensure_repo(self.data_path)
+        staterepo.ensure(self.data_path)
 
         # The commit index, rebuilt on startup exactly as its module says it
         # is. It never was: nothing called `rebuild_index`, so `index.json`

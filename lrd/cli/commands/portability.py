@@ -61,8 +61,8 @@ def cmd_push(args: argparse.Namespace) -> int:
         and instance_repo.is_worktree(data_path / ".bbs")
     ):
         err(
-            "This instance's memory and state are not branches of its repository yet. "
-            "Start the daemon once to migrate them, then push."
+            "This instance's memory and state are not branches of its repository, "
+            "so there is nothing to push as one instance."
         )
         return 1
 

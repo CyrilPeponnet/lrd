@@ -27,33 +27,6 @@ class TestEnsure:
         assert "tasks/t1.json" in tracked
         assert not any(p.startswith("locks/") or p.endswith(".tmp") for p in tracked)
 
-    def test_the_data_repo_learns_to_ignore_it(self, tmp_path: Path) -> None:
-        # An instance made before the state repo: its data .gitignore lacks the line.
-        (tmp_path / ".gitignore").write_text("/memory/\n/workspace/\n")
-        staterepo.ensure(tmp_path)
-        staterepo.ensure(tmp_path)  # idempotent
-        assert (tmp_path / ".gitignore").read_text().splitlines().count("/.bbs/") == 1
-
-    def test_moves_the_old_run_log_in(self, tmp_path: Path) -> None:
-        old = tmp_path / "workspace" / "logs" / "daemon.jsonl"
-        old.parent.mkdir(parents=True)
-        old.write_text(json.dumps({"event": "outcome", "task_id": "old"}) + "\n")
-
-        staterepo.ensure(tmp_path, migrate=True)
-
-        assert not old.exists()
-        assert [e["task_id"] for e in runlog.read(tmp_path)] == ["old"]
-
-    def test_an_old_log_goes_in_front_of_a_newer_one(self, tmp_path: Path) -> None:
-        old = tmp_path / "workspace" / "logs" / "daemon.jsonl"
-        old.parent.mkdir(parents=True)
-        old.write_text(json.dumps({"event": "outcome", "task_id": "old"}))  # no newline
-        runlog.append(tmp_path, "outcome", "new")
-
-        staterepo.ensure(tmp_path, migrate=True)
-
-        assert [e["task_id"] for e in runlog.read(tmp_path)] == ["old", "new"]
-
 
 class TestSnapshot:
     def test_commits_a_change_and_nothing_when_nothing_changed(self, tmp_path: Path) -> None:
@@ -65,8 +38,30 @@ class TestSnapshot:
 
         assert first.success and first.value
         assert again.success and again.value == ""
-        assert "runlog.jsonl" in _git(staterepo.root(tmp_path), "ls-files")
+        assert "runlog/" in _git(staterepo.root(tmp_path), "ls-files")
 
     def test_without_a_repo_it_fails_rather_than_creating_one(self, tmp_path: Path) -> None:
         assert not staterepo.snapshot(tmp_path).success
         assert not (tmp_path / ".bbs" / ".git").exists()
+
+
+class TestRunLogByDay:
+    def test_a_finished_day_never_changes_again(self, tmp_path: Path) -> None:
+        """Catches: one ever-growing file, stored whole again at every snapshot."""
+        from datetime import UTC, datetime, timedelta
+
+        yesterday = runlog.path(tmp_path, datetime.now(UTC) - timedelta(days=1))
+        yesterday.parent.mkdir(parents=True)
+        yesterday.write_text(json.dumps({"event": "outcome", "task_id": "old"}) + "\n")
+        before = yesterday.read_text()
+
+        runlog.append(tmp_path, "outcome", "new")
+
+        assert yesterday.read_text() == before
+        assert [r["task_id"] for r in runlog.read(tmp_path, "outcome")] == ["old", "new"]
+
+    def test_a_half_written_line_is_skipped(self, tmp_path: Path) -> None:
+        runlog.append(tmp_path, "outcome", "t1")
+        with runlog.path(tmp_path).open("a") as f:
+            f.write('{"event": "outc')
+        assert [r["task_id"] for r in runlog.read(tmp_path)] == ["t1"]

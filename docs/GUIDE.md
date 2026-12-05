@@ -726,7 +726,7 @@ claims (a task that legitimately needs no change records an empty `chore:` commi
 
 The **durable record** is `.bbs/`, the instance repo's `state` branch: each
 task, its result and evaluation, the trust and people files, and the **structured run
-log** (`runlog.jsonl`, one line per lifecycle event). The daemon commits it every 30
+log** (`runlog/<day>.jsonl`, one line per lifecycle event). The daemon commits it every 30
 seconds when something changed, and once more on shutdown. Uncommitted, in
 `data/workspace/`: **transcripts** in two forms — the adapter's raw stream and a normalized,
 executor-agnostic turn-by-turn trace. `lrd bbs tasks show [--transcript]` stitches them;
@@ -990,7 +990,7 @@ my-agent/                     # the instance repo — this is what evolves
     ├── skills/               # SKILL.md capabilities
     ├── memory/               # `memory` branch worktree: MEMORY.md, procedures/, world/
     ├── policies/             # Tier 1 decision rules (Rego bundle)
-    ├── .bbs/                 # `state` branch worktree: board, trust, people, runlog.jsonl
+    ├── .bbs/                 # `state` branch worktree: board, trust, people, runlog/
     ├── private/keys/         # Ed25519 identity (gitignored)
     └── workspace/            # ephemeral, gitignored
         ├── tasks/<id>/       # per-task working dir (or target-repo worktree)

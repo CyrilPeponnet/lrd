@@ -384,11 +384,16 @@ class GitBBSProvider:
             if not src.exists():
                 return Result.fail(f"Task not in {from_state}: {task_id}")
 
-            # Read, update state, write to new location
+            # Move first, then update in place. Written to the new folder and
+            # then removed from the old one, a task was briefly in both, and a
+            # state snapshot taken then carried it twice. A rename leaves it in
+            # exactly one folder at every instant.
+            from lrd.core.staterepo import write_atomic
+
             data = json.loads(src.read_text())
             data["state"] = to_state
-            dst.write_text(json.dumps(data, indent=2))
-            src.unlink()
+            src.replace(dst)
+            write_atomic(dst, json.dumps(data, indent=2))
 
             return Result.ok(True)
         except Exception as e:
@@ -490,7 +495,9 @@ class BBS:
         trust_path = self.provider.bbs_path / "trust.json"
         try:
             data = {"trusted": [e.to_dict() for e in trust.values()]}
-            trust_path.write_text(json.dumps(data, indent=2))
+            from lrd.core.staterepo import write_atomic
+
+            write_atomic(trust_path, json.dumps(data, indent=2))
             self._trust_cache = trust
             return Result.ok(True)
         except Exception as e:

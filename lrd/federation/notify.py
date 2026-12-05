@@ -30,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from lrd.core.staterepo import write_atomic
 from lrd.federation import people
 
 KINDS = ("needs_you", "settled", "alert", "noted", "handed_off", "activity")
@@ -79,12 +80,12 @@ def _keys(inbox: Path) -> set[str]:
 def _next_id(inbox: Path) -> int:
     path = inbox / ".seq"
     n = int(path.read_text() or 0) + 1 if path.exists() else 1
-    path.write_text(str(n))
+    write_atomic(path, str(n))
     return n
 
 
 def _write(inbox: Path, entry: Notification) -> None:
-    (inbox / f"n-{entry.id:08d}.json").write_text(json.dumps(asdict(entry), indent=2))
+    write_atomic(inbox / f"n-{entry.id:08d}.json", json.dumps(asdict(entry), indent=2))
     with (inbox / ".keys").open("a") as keys:
         keys.write(entry.key + "\n")
 

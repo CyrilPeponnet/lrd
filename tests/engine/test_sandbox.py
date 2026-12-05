@@ -99,6 +99,47 @@ class TestSettings:
             str(tmp_path / ".bbs" / ".git"),
         ]
 
+    def test_git_config_and_hooks_stay_out_of_reach(self, tmp_path: Path) -> None:
+        """Catches: a confined task redirecting the instance push through
+        `.git/config`, or running code unconfined through a hook."""
+        import subprocess
+
+        from lrd.capabilities.memory import ensure_repo
+        from lrd.core import staterepo
+
+        home = tmp_path / "a-01"
+        home.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=home, check=True)
+        data = home / "data"
+        data.mkdir()
+        (data / ".gitignore").write_text("/memory/\n/workspace/\n/.bbs/\n")
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.email=a@b",
+                "-c",
+                "user.name=a",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "genesis",
+            ],
+            cwd=home,
+            check=True,
+        )
+        ensure_repo(data)
+        staterepo.ensure(data)
+
+        fs = build_settings({}, data)["filesystem"]
+
+        assert str(home / ".git") in fs["allowWrite"]  # memory commits still work
+        for denied in ("config", "hooks", "info", "worktrees/-bbs"):
+            assert str((home / ".git" / denied).resolve()) in [
+                str(Path(p).resolve()) for p in fs["denyWrite"]
+            ], denied
+
 
 class TestBannerLine:
     """What the banner says has to match what is enforced.

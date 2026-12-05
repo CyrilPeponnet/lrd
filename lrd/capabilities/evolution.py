@@ -507,6 +507,7 @@ def load_experiments(data_path: str | Path) -> dict[str, Experiment]:
 
     root = instance_root(data_path)
     experiments: dict[str, Experiment] = {}
+    relocated = False
     for name, entry in raw.items():
         try:
             exp = Experiment(**entry)
@@ -514,8 +515,29 @@ def load_experiments(data_path: str | Path) -> dict[str, Experiment]:
             continue
         if root and not _branch_exists(root, exp.branch):
             continue  # branch gone (merged/killed elsewhere) — drop
+        if root and not Path(exp.worktree).is_dir() and _reopen_worktree(root, data_path, exp):
+            relocated = True
         experiments[name] = exp
+    if relocated:
+        save_experiments(data_path, experiments)
     return experiments
+
+
+def _reopen_worktree(root: Path, data_path: Path, exp: Experiment) -> bool:
+    """Check a live experiment's branch out again where this host keeps worktrees.
+
+    The registry travels with the instance (on `state`) and the branch does
+    too, but a worktree is host-local: after `lrd clone` the experiment named a
+    directory on the old host, took no traffic, and held the only experiment
+    slot until it aged out.
+    """
+    worktree = _worktrees_root(data_path) / exp.name
+    git._run_git("worktree", "prune", cwd=root, check=False)
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    if not git.worktree_add(worktree, exp.branch, cwd=root):
+        return False
+    exp.worktree = str(worktree)
+    return True
 
 
 def save_experiments(data_path: str | Path, experiments: dict[str, Experiment]) -> None:
@@ -531,9 +553,10 @@ def save_experiments(data_path: str | Path, experiments: dict[str, Experiment]) 
 
 def instance_root(data_path: str | Path) -> Path | None:
     """Root of the git repo enclosing the data dir (the instance repo)."""
-    from lrd.core import instance_repo
-
-    return instance_repo.root(data_path)
+    result = git._run_git("rev-parse", "--show-toplevel", cwd=data_path, check=False)
+    if result.returncode != 0:
+        return None
+    return Path(result.stdout.strip())
 
 
 def allowed_harness_paths(root: Path, data_path: Path) -> tuple[str, ...]:

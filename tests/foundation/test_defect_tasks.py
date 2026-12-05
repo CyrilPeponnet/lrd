@@ -291,8 +291,10 @@ class TestGapsSurfaceOnSuccesses:
         from lrd.runtime.daemon import AgentDaemon, DaemonConfig
 
         data = tmp_path / "data"
-        (data / ".bbs").mkdir(parents=True, exist_ok=True)
-        log = data / ".bbs" / "runlog.jsonl"
+        from lrd.core import runlog
+
+        log = runlog.path(data)
+        log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(
             "".join(
                 json.dumps({"event": "outcome", "task_id": f"t{i}", "usage": {"tool_calls": c}})

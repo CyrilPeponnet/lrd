@@ -33,8 +33,29 @@ class CloneReport:
 
 
 def clone_instance(url: str, target: Path, mnemonic: str | None) -> Result[CloneReport]:
+    """Clone, and on any failure remove what this call created, so it can be retried."""
     if target.exists() and any(target.iterdir()):
         return Result.fail(f"{target} exists and is not empty")
+    existed = target.exists()
+    try:
+        result = _clone(url, target, mnemonic)
+    except Exception as error:  # a half-made instance is worse than none
+        result = Result.fail(f"{type(error).__name__}: {error}")
+    if not result.success:
+        import shutil
+
+        if existed:
+            for entry in target.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(target, ignore_errors=True)
+    return result
+
+
+def _clone(url: str, target: Path, mnemonic: str | None) -> Result[CloneReport]:
     cloned = git._run_git("clone", "--quiet", "--branch", "main", url, str(target), check=False)
     if cloned.returncode != 0:
         return Result.fail(f"git clone failed: {cloned.stderr.strip()}")

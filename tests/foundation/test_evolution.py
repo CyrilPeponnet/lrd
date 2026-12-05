@@ -110,6 +110,29 @@ class TestPropose:
 
         assert "doomed" not in load_experiments(instance)
 
+    def test_a_live_experiment_gets_its_worktree_back_after_a_move(self, instance: Path) -> None:
+        """Catches: after `lrd clone`, an experiment naming the old host's
+        worktree, taking no traffic and holding the only slot."""
+        import json
+        import shutil
+
+        exp = propose_experiment(instance, "moved").value
+        assert exp is not None
+        root = instance_root(instance)
+        assert root is not None
+        git.worktree_remove(exp.worktree, cwd=root, force=True)
+        shutil.rmtree(exp.worktree, ignore_errors=True)
+        registry = instance / ".bbs" / "evolution" / "experiments.json"
+        raw = json.loads(registry.read_text())
+        raw["moved"]["worktree"] = "/old/host/worktrees/moved"
+        registry.write_text(json.dumps(raw))
+
+        reopened = load_experiments(instance)["moved"]
+
+        assert Path(reopened.worktree).is_dir()
+        assert git.get_current_branch(cwd=Path(reopened.worktree)) == "evolve/moved"
+        assert json.loads(registry.read_text())["moved"]["worktree"] == reopened.worktree
+
 
 class TestImmutableBase:
     def test_harness_change_allowed(self, instance: Path) -> None:

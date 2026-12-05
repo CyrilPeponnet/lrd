@@ -10,6 +10,7 @@ rebuild the key file (docs/DESIGN.md, "Portability").
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -85,20 +86,34 @@ def restore(
     if not text.strip():
         return Result.fail("the vault holds no identity key")
 
+    # Verified in a file of its own first: the vault may hold a stale key,
+    # and a working one on disk must never be overwritten by it.
     key = key_path(data_path, agent_name)
     key.parent.mkdir(parents=True, exist_ok=True)
-    key.touch(mode=0o600)
-    key.chmod(0o600)
-    key.write_text(text if text.endswith("\n") else text + "\n")
-    public = subprocess.run(
-        ["ssh-keygen", "-y", "-f", str(key)], capture_output=True, text=True, check=False
-    )
-    if public.returncode != 0:
-        key.unlink()
-        return Result.fail(f"the vault's identity key is not a key: {public.stderr.strip()}")
-    key.with_name(key.name + ".pub").write_text(public.stdout)
-    if fingerprint and fingerprint_of(key) != fingerprint:
-        key.unlink()
-        key.with_name(key.name + ".pub").unlink()
-        return Result.fail("the vault's identity key is not this instance's (fingerprint differs)")
-    return Result.ok(key)
+    candidate = key.with_name(f".{key.name}.restoring")
+    candidate.unlink(missing_ok=True)
+    descriptor = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(text if text.endswith("\n") else text + "\n")
+    try:
+        public = subprocess.run(
+            ["ssh-keygen", "-y", "-f", str(candidate)], capture_output=True, text=True, check=False
+        )
+        if public.returncode != 0:
+            return Result.fail(f"the vault's identity key is not a key: {public.stderr.strip()}")
+        restored = fingerprint_of(candidate)
+        if fingerprint and restored != fingerprint:
+            return Result.fail(
+                "the vault's identity key is not this instance's (fingerprint differs)"
+            )
+        if key.exists():
+            if fingerprint_of(key) == restored:
+                return Result.ok(key)
+            return Result.fail(
+                f"a different key is already at {key}; move it away first if it is wrong"
+            )
+        candidate.replace(key)
+        key.with_name(key.name + ".pub").write_text(public.stdout)
+        return Result.ok(key)
+    finally:
+        candidate.unlink(missing_ok=True)

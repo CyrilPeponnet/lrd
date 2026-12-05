@@ -392,15 +392,11 @@ def format_memory_commit(
     return message
 
 
-def ensure_repo(data_path: str | Path, migrate: bool = False) -> Path:
-    """The memory worktree (`memory` branch), created with an empty index if missing.
-
-    `migrate` folds a standalone memory repo into the instance repo; see
-    `core/instance_repo.attach`.
-    """
+def ensure_repo(data_path: str | Path) -> Path:
+    """The memory worktree (`memory` branch), created with an empty index if missing."""
     from lrd.core import instance_repo
 
-    base = instance_repo.attach(data_path, "memory", BRANCH, migrate=migrate)
+    base = instance_repo.attach(data_path, "memory", BRANCH)
     ignore_strays(base)
     index = base / INDEX
     if not index.exists():

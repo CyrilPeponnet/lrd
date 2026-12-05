@@ -241,11 +241,14 @@ By default the executor runs with the user's full rights. `daemon.sandbox` wraps
 every executor in a runtime such as `srt`, with settings passed through verbatim.
 LRD adds only what it knows: its own data directory, the target repository and
 each executor's config directory to `allowWrite`, and the trust and people files
-and the state worktree's link to its repository to `denyWrite`. Memory is a
-worktree of the instance repo, so when it is, the instance's `.git` is writable
-too: a confined `lrd memory add` or dream must be able to commit. That also lets
-a task write the harness history, which confinement never protected: the
-harness files themselves sit in the writable data directory.
+to `denyWrite`. Memory is a worktree of the instance repo, so the instance's
+`.git` is writable too: a confined `lrd memory add` or dream must be able to
+commit. What in `.git` could reach outside the sandbox is denied: the config (a
+`pushurl` would send the instance push elsewhere; `core.fsmonitor` would run a
+task's code unconfined at the next snapshot), the hooks, `info/`, and the state
+worktree's own git directory, since committing to `state` is the daemon's job
+alone. The harness history stays writable, which confinement never protected:
+the harness files themselves sit in the writable data directory.
 
 Reads are allowed everywhere until denied. Instances that share a host can
 therefore read each other's memory unless each one's `denyRead` names the others,
@@ -288,23 +291,29 @@ for it:
 my-agent/.git
 ├── main     → my-agent/              agent.md, skills/, policies/, config.yaml
 ├── memory   → my-agent/data/memory/  MEMORY.md, procedures/, world/
-└── state    → my-agent/data/.bbs/    tasks/, results/, trust, people, runlog.jsonl,
+└── state    → my-agent/data/.bbs/    tasks/, results/, trust, people, runlog/,
                                       evolution/, dreams/, surfaces/
 ```
 
 Each worktree has its own index and HEAD, so a memory commit, a state snapshot
 and a harness merge never contend for one lock. One clone and one push move the
-whole instance. An instance made before this layout is migrated when its daemon
-starts: a standalone memory repo joins with its history (its old directory is
-kept under `workspace/migrated/`), and state that used to sit in the gitignored
-workspace moves onto `state`. That state includes the run log, which evolution,
-policy replay, forgetting and the survey all read, plus the running experiment,
-merges on probation and a dream's trial.
+whole instance. `lrd create` and `lrd clone` add the worktrees before anything
+writes into them, and a worktree is never laid over files already on disk:
+those would have to be moved aside or overwritten, and either can lose a board.
+
+`state` holds what used to be lost with the workspace: the run log, which
+evolution, policy replay, forgetting and the survey all read, plus the running
+experiment, merges on probation, a dream's trial and each chat bridge's cursor.
+The run log is one file per day (`runlog/<day>.jsonl`). Git stores each changed
+file whole, so one ever-growing log would be stored again in full at every
+snapshot; split by day, a snapshot re-stores only today's.
 
 Writers to `state` never commit. The daemon, the CLI and the gateway all write
-the board, and each write is an atomic rename, so a snapshot sees every file
-either before or after a write. The daemon commits `state` every 30 seconds
-when something changed, and once more on shutdown.
+the board, so every file is replaced by an atomic rename, and a task changes
+folder by a rename too: a snapshot sees each file before or after a write, and
+each task in exactly one folder. The run log is appended to, and a half-written
+last line is skipped by its readers. The daemon commits `state` every 30
+seconds when something changed, and once more on shutdown.
 
 ### Transcripts are a working set
 

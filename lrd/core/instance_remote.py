@@ -109,6 +109,29 @@ def snapshot_transcripts(home: Path, files: list[Path]) -> str:
     return commit
 
 
+def _lost_to_another_host(porcelain: str) -> bool:
+    """A fast-forward refusal on `main`, `memory` or `state`, and nothing else.
+
+    Only that means another host pushed this instance. A server hook, a
+    protected branch or a file too large for the host is refused too
+    (`[remote rejected]`), and treating it as a second host would stop all
+    work for a problem a person must fix on the remote.
+    """
+    ours = {f"refs/heads/{b}" for b in BRANCHES}
+    for line in porcelain.splitlines():
+        flag, _, rest = line.partition("\t")
+        if flag != "!" or "\t" not in rest:
+            continue
+        refs, _, summary = rest.partition("\t")
+        if (
+            refs.split(":")[-1] in ours
+            and summary.startswith("[rejected]")
+            and ("fetch first" in summary or "non-fast-forward" in summary)
+        ):
+            return True
+    return False
+
+
 def push(home: Path, url: str, transcripts: bool = True) -> Result[str]:
     """Push every instance branch to `url`. `ok(summary)` or `fail(git's words)`."""
     refspecs = [
@@ -122,7 +145,7 @@ def push(home: Path, url: str, transcripts: bool = True) -> Result[str]:
     result = git._run_git("push", "--porcelain", "--prune", url, *refspecs, cwd=home, check=False)
     if result.returncode != 0:
         reason = (result.stderr or result.stdout).strip()
-        if any(line.startswith("!") for line in result.stdout.splitlines()):
+        if _lost_to_another_host(result.stdout):
             reason = (
                 f"{SUPERSEDED}: another host pushed this instance. Nothing was forced.\n{reason}"
             )

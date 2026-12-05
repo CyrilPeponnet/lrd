@@ -569,10 +569,14 @@ def _create_data_structure(data_path: Path) -> None:
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
 
-    # Memory is its own git repo, opened with an empty index
+    # Memory and state are branches of the instance repo, checked out as
+    # worktrees. Both are made here, first, while nothing has written into
+    # them: a worktree is never laid over files already on disk.
     from lrd.capabilities.memory import ensure_repo
+    from lrd.core import staterepo
 
     git.commit("init: memory", cwd=ensure_repo(data_path))
+    staterepo.ensure(data_path)
 
     # Create .gitignore for private (only unencrypted keys)
     # Note: *.sops.yaml files CAN be committed - they're SOPS encrypted
@@ -714,7 +718,6 @@ def _init_bbs(
 
         from lrd.core import staterepo
 
-        staterepo.ensure(data_path)
         staterepo.snapshot(data_path, "init: state")
 
     except Exception:

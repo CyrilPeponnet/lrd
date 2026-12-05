@@ -30,9 +30,10 @@ def _writables(data_path: Path, extra: list[str] | None) -> list[str]:
     paths = [str(data_path), *(extra or []), "/tmp", "/private/tmp"]
     # Memory is a worktree of the instance repo, and a commit in a worktree
     # writes the shared object store and refs. Without this a confined
-    # `lrd memory add` or dream cannot commit. It also lets a task write the
-    # harness branch's history, which it could already bypass by editing the
-    # harness files in the data directory.
+    # `lrd memory add` or dream cannot commit. What in `.git` could reach
+    # outside the sandbox stays denied (`_git_control`). The harness history
+    # stays writable, which confinement never protected: the harness files
+    # themselves are in the writable data directory.
     from lrd.core import instance_repo
 
     if instance_repo.is_worktree(data_path / "memory") and (home := instance_repo.root(data_path)):
@@ -62,11 +63,35 @@ def build_settings(
     filesystem["denyWrite"] = [
         *(filesystem.get("denyWrite") or []),
         *(str(data_path / ".bbs" / name) for name in ("trust.json", "people.json")),
-        # The state worktree's link to its repo: repointed, the next
-        # snapshot would commit the board somewhere else.
-        str(data_path / ".bbs" / ".git"),
+        *_git_control(data_path),
     ]
     return rendered
+
+
+def _git_control(data_path: Path) -> list[str]:
+    """What in git would let a task act outside its confinement, never writable.
+
+    A task may need to commit to memory, so the object store and refs stay
+    writable. What may not be: the config (a `pushurl` or `insteadOf` would
+    send the instance push, memory, transcripts and vault included, wherever
+    the task likes; `core.fsmonitor` or `core.hooksPath` would run its code
+    unconfined at the daemon's next snapshot), the hooks, `info/` and the
+    state worktree's own git directory (its `commondir` repoints the board's
+    commits). Committing to `state` is the daemon's job alone.
+    """
+    from lrd.core import instance_repo
+
+    memory, state = data_path / "memory", data_path / ".bbs"
+    denied = [str(state / ".git")]
+    home = instance_repo.root(data_path) if instance_repo.is_worktree(memory) else None
+    if home is not None:
+        common = home / ".git"
+        denied += [str(common / "config"), str(common / "hooks"), str(common / "info")]
+        if (state_gitdir := instance_repo.gitdir(state)) is not None:
+            denied.append(str(state_gitdir))
+    elif (memory / ".git").is_dir():
+        denied += [str(memory / ".git" / "config"), str(memory / ".git" / "hooks")]
+    return denied
 
 
 def wrapper_argv(
