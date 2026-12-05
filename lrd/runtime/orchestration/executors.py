@@ -68,76 +68,74 @@ class ExecutorsMixin:
         adapter = getattr(spec, "adapter", "") or ""
         return harness_has_shell(self._harness_tool_args(profile or "", harness_data), adapter)
 
-    def _sandbox_for(self: AgentDaemon, task: Task) -> list[str] | None:
-        """Which confinement this task's executor runs under.
+    def _sandbox_for(self: AgentDaemon, task: Task, work_dir: Path) -> list[str] | None:
+        """This task's confinement, rendered for the directory it works in.
 
-        A repair task's worktree has to write the framework's `.git` to commit
-        its branch; nothing else does, and the distinction is load-bearing.
-        With one wrapper for both, the sandbox correctly refused every edit to
-        the framework's files — the executor tried `chmod +w` and `xattr` and
-        got nowhere — and then committed to the framework's `main` anyway,
-        because `git commit` reads the index and writes `.git`, and never
-        touches the working tree at all. Files protected, history not.
+        What a task may write in git follows from where it works
+        (`sandbox.git_grants`): in a worktree on its own branch (`lrd/<id>`
+        of the target repository or the framework, `evolve/<name>` of the
+        instance) it may commit that branch, and nothing else. Before, a
+        repair or a proposal got its repository's whole `.git`; under one
+        wrapper for everything, a confined repair that could not edit the
+        framework's files committed to its `main` instead, because `git
+        commit` needs only `.git`.
 
-        `None` means "this pool's default wrapper", which is also what an
-        unconfined instance gets, so the ordinary path is unchanged.
+        `None` when the instance is not confined.
         """
-        from lrd.capabilities.evolution import parse_evolution_source
+        from lrd.engine.sandbox import wrapper_argv
 
-        if task.source.startswith("repair:"):
-            return getattr(self._pool, "sandbox_repair", None) or None
-        if parse_evolution_source(task.source):
-            return getattr(self._pool, "sandbox_evolution", None) or None
-        return None
+        argv = wrapper_argv(
+            self.config.sandbox,
+            self.data_path,
+            self._sandbox_writables,
+            work_dir=work_dir,
+            # Per work directory: a task's arms run at once, each in its own.
+            name=f"task-{task.task_id}-{work_dir.name}",
+            config_dirs=self._sandbox_config_dirs,
+        )
+        return argv or None
 
-    def _executor_writables(
-        self: AgentDaemon, for_repair: bool = False, for_evolution: bool = False
-    ) -> list[str]:
-        """Paths the executors themselves need to write, from their profiles.
+    def _confine_git(
+        self: AgentDaemon, executor: Executor, work_dir: Path, rejected: list[str]
+    ) -> None:
+        """Give a confined run its own object directory, and take its objects
+        in, checked, as it ends (`sandbox.task_git`). Why a branch was
+        refused goes in `rejected`."""
+        from lrd.engine import sandbox
 
-        pi takes a lock inside `PI_CODING_AGENT_DIR` and Claude Code insists on
-        `/tmp/claude-<uid>`; denying either kills the run before it starts.
+        executor.task_env = sandbox.task_env(self.data_path, work_dir)
+
+        def adopt(path: Path) -> None:
+            if problem := sandbox.adopt(self.data_path, path):
+                rejected.append(problem)
+
+        executor.adopt = adopt
+
+    def _executor_writables(self: AgentDaemon) -> list[str]:
+        """Paths the executors themselves need to write, besides their config
+        directories (`_executor_config_dirs`): Claude Code insists on
+        `/tmp/claude-<uid>`, and denied it, dies before it starts."""
+        if any(p.adapter == "claude_code" for p in self._pool.profiles.values()):
+            return [f"/tmp/claude-{os.getuid()}"]
+        return []
+
+    def _executor_config_dirs(self: AgentDaemon) -> list[str]:
+        """Each profile's executor config directory, from its profile.
+
+        Writable, because pi takes a lock in `PI_CODING_AGENT_DIR` and Claude
+        Code writes its sessions in `~/.claude`; less what in them the
+        operator's own sessions load and run (`sandbox.config_denied`).
         Reading them off the profiles keeps that off the operator's checklist.
-
-        `for_repair` adds the framework's `.git`, which a repair task's
-        worktree needs to commit its branch and which nothing else does.
-        `for_evolution` adds the instance repository's, for the same reason:
-        an evolution proposal commits its branch from a worktree of it.
         """
-
-        paths = [str(Path(self.config.target_repo))] if self.config.target_repo else []
+        paths: list[str] = []
         for profile in self._pool.profiles.values():
             env = profile.config.get("env") or {}
             for key in ("PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR"):
                 if value := env.get(key):
                     paths.append(str(value))
-            if profile.adapter == "claude_code":
-                paths += [str(Path("~/.claude").expanduser()), f"/tmp/claude-{os.getuid()}"]
-
-        # A repair task's worktree lives under the data path, which is
-        # writable — but `git commit` inside a worktree writes objects, refs
-        # and worktree metadata into the **framework's** `.git`, which is
-        # not. Without this a confined repair reaches the end of the work and
-        # cannot record it, and the failure reads like an executor that did
-        # nothing.
-        #
-        # Only `.git`. The checkout itself stays read-only, which is the whole
-        # reason to confine a self-repairing instance: an executor that can
-        # edit the framework in place does, instead of reporting it, and then
-        # there is nothing left for triage to find.
-        if for_repair and self.config.enable_self_repair:
-            framework = self._framework_checkout()
-            if framework is not None:
-                paths.append(str(framework / ".git"))
-        # Same shape, other repository. An ordinary task must not have it: a
-        # commit to the instance's main changes the harness with no gate.
-        if for_evolution and self.config.enable_evolution:
-            from lrd.capabilities.evolution import instance_root
-
-            root = instance_root(self.data_path)
-            if root is not None:
-                paths.append(str(root / ".git"))
-        return paths
+            if profile.adapter == "claude_code" and not env.get("CLAUDE_CONFIG_DIR"):
+                paths.append(str(Path("~/.claude").expanduser()))
+        return list(dict.fromkeys(paths))
 
     async def _select_executor(self: AgentDaemon, task: Task) -> str:
         """Which profile runs this task.

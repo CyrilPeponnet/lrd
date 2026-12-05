@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 from lrd.core import git, instance_repo
@@ -64,7 +65,8 @@ def snapshot(data_path: str | Path, message: str = "state: snapshot") -> Result[
 def write_atomic(path: Path, text: str) -> None:
     """Write `path` so that a snapshot never sees half of it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    # Per thread as well as per process: the daemon writes from worker threads.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text)
     tmp.replace(path)
 

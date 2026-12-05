@@ -67,16 +67,11 @@ class ExecutorPool:
         self.profiles = profiles
         self.default = default if default in profiles else next(iter(profiles))
         self._instances: dict[tuple[str, tuple[str, ...] | None], Executor] = {}
+        self._registered: dict[str, Executor] = {}
         # One confinement for the whole instance, not one per profile. A
         # profile that carried its own would lose it the moment somebody
         # switched its adapter, which is how it was lost once already.
         self.sandbox = list(sandbox or [])
-        #: The wrapper for work that may write the framework's `.git` — a
-        #: repair task's worktree commits. Empty means "same as `sandbox`".
-        self.sandbox_repair: list[str] = []
-        #: The wrapper for evolution proposals, which commit their branch into
-        #: the instance repository's `.git`. Empty means "same as `sandbox`".
-        self.sandbox_evolution: list[str] = []
         #: The instance's signing key, passed to every executor it builds so
         #: a task's commits are attributable to the agent that made them.
         self.signing_key: str = ""
@@ -117,31 +112,37 @@ class ExecutorPool:
     def get(self, name: str | None = None, sandbox: list[str] | None = None) -> Executor:
         """The executor for a profile (default when name is None/unknown).
 
-        `sandbox` overrides this pool's wrapper for one class of work. It is
-        part of the cache key rather than a mutation, because instances are
-        shared and tasks run concurrently — setting `executor.sandbox` per
-        call would hand one task's confinement to whichever task was running
-        beside it.
-
-        What needs it: a **repair** task has to write the framework's `.git`
-        to commit its branch, and an ordinary task has no business there.
-        Measured with one wrapper for both: the sandbox correctly refused
-        every edit to the framework's files — the executor tried `chmod +w`
-        and `xattr` and got nowhere — and then committed to the framework's
-        `main` anyway, because `git commit` needs only the index.
+        `sandbox` overrides this pool's wrapper for one task: what a task may
+        write depends on the directory it works in (`sandbox.git_grants`).
+        Such an executor is built fresh and never cached. Instances are shared
+        and tasks run concurrently, so setting `executor.sandbox` on a cached
+        one would hand one task's confinement to whichever ran beside it, and
+        caching one per task would keep every task's executor forever.
         """
         key = name if name in self.profiles else self.default
-        cache_key = (key, tuple(sandbox) if sandbox is not None else None)
+        cache_key = (key, None)
+        if sandbox is not None:
+            return self._build(key, sandbox)
         if cache_key not in self._instances:
-            profile = self.profiles[key]
-            config = dict(profile.config)
-            resolve = config.pop("resolve", None) or []
-            executor = get_executor(profile.adapter, **config)
-            executor.resolve = shlex.split(resolve) if isinstance(resolve, str) else list(resolve)
-            executor.sandbox = list(self.sandbox if sandbox is None else sandbox)
-            executor.signing_key = self.signing_key
-            self._instances[cache_key] = executor
+            self._instances[cache_key] = self._build(key, self.sandbox)
         return self._instances[cache_key]
+
+    def _build(self, key: str, sandbox: list[str]) -> Executor:
+        if key in self._registered:
+            # Made by the caller, so not remade here: a copy, confined.
+            import copy
+
+            made = copy.copy(self._registered[key])
+            made.sandbox = list(sandbox)
+            return made
+        profile = self.profiles[key]
+        config = dict(profile.config)
+        resolve = config.pop("resolve", None) or []
+        executor = get_executor(profile.adapter, **config)
+        executor.resolve = shlex.split(resolve) if isinstance(resolve, str) else list(resolve)
+        executor.sandbox = list(sandbox)
+        executor.signing_key = self.signing_key
+        return executor
 
     def register(self, name: str, executor: Executor, description: str = "") -> None:
         """Add a ready-made executor under a profile name.
@@ -154,6 +155,7 @@ class ExecutorPool:
             name=name, adapter=executor.name, description=description
         )
         self._instances[(name, None)] = executor
+        self._registered[name] = executor
 
     def resolve(self, name: str | None) -> str:
         """The profile name that would actually be used."""

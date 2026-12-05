@@ -113,7 +113,9 @@ memory/
 ### Dreaming
 
 A dream rewrites memory from recent transcripts, on a worktree of the memory
-repository. It must pass two gates before it merges:
+repository. It edits files and does not commit; the daemon commits its
+worktree with the dream's answer (its evidence rows and counts) as the message.
+It must pass two gates before it merges:
 
 - **Admission:** the result is well-formed, and no pinned or recently used entry
   is lost.
@@ -239,16 +241,104 @@ function in `federation/commands.py`, and the surfaces add no rules of their own
 
 By default the executor runs with the user's full rights. `daemon.sandbox` wraps
 every executor in a runtime such as `srt`, with settings passed through verbatim.
-LRD adds only what it knows: its own data directory, the target repository and
-each executor's config directory to `allowWrite`, and the trust and people files
-to `denyWrite`. Memory is a worktree of the instance repo, so the instance's
-`.git` is writable too: a confined `lrd memory add` or dream must be able to
-commit. What in `.git` could reach outside the sandbox is denied: the config (a
-`pushurl` would send the instance push elsewhere; `core.fsmonitor` would run a
-task's code unconfined at the next snapshot), the hooks, `info/`, and the state
-worktree's own git directory, since committing to `state` is the daemon's job
-alone. The harness history stays writable, which confinement never protected:
-the harness files themselves sit in the writable data directory.
+LRD adds what only it knows: the data directory, temp dirs and each executor's
+config directory to `allowWrite`, and to `denyWrite` everything through which a
+task could act outside its confinement by way of the daemon.
+
+**The daemon's git goes where LRD says, not where a work tree says.** The
+daemon and the CLI run git, unconfined, in directories a confined task wrote:
+they snapshot `state`, commit memory, merge dreams, check deliverables and push
+the instance. Left to itself git finds its repository through the first `.git`
+on the way up and a worktree's `commondir`, so a task that rewrote either would
+choose the config the next command reads (`core.fsmonitor`, hooks, filters, a
+remote). So a process first says which repositories it trusts (the instance
+repo, standalone memory and state, the fleet repo, the target repository, the
+framework; `instance_repo.trust_instance`), and every git command it then runs
+is pinned to them (`core.git.locate`):
+
+- `GIT_DIR` and `GIT_WORK_TREE` come from the trusted repository's own records.
+  A linked worktree counts only if exactly one gitdir there names it back, its
+  `.git` file names that gitdir, and that gitdir's `commondir` names the
+  repository. Anything else is refused, never followed: a broken link in a
+  dream's worktree must not resolve to the instance's `main`.
+- Every command runs with fsmonitor, hooks, submodule recursion and replace
+  refs off, and a nested repository is unstaged before any commit.
+- The data directory is never a repository root. The instance repo is found by
+  searching above it (`instance_repo.enclosing`), so a planted `data/.git` is
+  never trusted.
+
+**A task writes files, and in git only its own branch.** The sandbox is rendered
+for each task from the directory it works in (`sandbox.git_grants`). The branch
+comes from the layout, never from the worktree's `HEAD`, which the task can
+write: `workspace/tasks/<id>` is `lrd/<id>` (its deliverable, of the target
+repository or the framework), `workspace/evolution/worktrees/<name>` is
+`evolve/<name>` (a proposal). Such a task may write its worktree's git
+directory, that one ref with its lock and reflog, and an object directory of its
+own (`GIT_OBJECT_DIRECTORY`, with the repository's store as a read-only
+alternate). When the run ends the daemon takes its objects in through
+`pack-objects | index-pack`, which names every object by hashing its content,
+puts the worktree back on its branch and checks the branch is whole
+(`git.adopt_objects`). A task that could write the shared store could store any
+content under the name of an object `main` uses.
+
+Nothing else in git is writable to any task: every trusted repository is denied
+outright, and in the one a task commits to, so are the config, hooks, `HEAD`,
+index, packed refs, the object store, every other branch and worktree, and its
+own worktree's links back. Outright, because an instance under `/tmp` sits
+inside a writable root. For the same reason a repository inside a writable
+root other than the data directory (`/tmp`, `$TMPDIR`, an executor's config
+directory) gets no grant and is denied whole: there, what is not denied is
+writable, and no deny can name a branch or a file that does not exist yet. A
+task's work in such a repository is not committed.
+
+Also denied, because the daemon executes them or decides by them: the policy,
+`agent.md`, the identity keys, trust and people, the experiment and dream
+registries, the run log, the sandbox's own settings (a task that rewrote them
+would widen the next one), and the daemon's work areas (experiments, dream jobs,
+the fleet repo) except the one this task works in. And what every later run is
+built from: memory, `skills/`, `tools/` and `prompts/`. These change through a
+gate (an experiment, a dream), never by a run editing them in place. Every
+denied path exists before the settings are written: on Linux, srt stands an
+empty file up on the host for a denied path that does not exist.
+
+An executor's own config directory (`~/.claude`, `CLAUDE_CONFIG_DIR`,
+`PI_CODING_AGENT_DIR`) has to be writable, or the executor dies at startup.
+What in it the operator's own unconfined sessions load and run is denied:
+settings (hooks), `CLAUDE.md`/`AGENTS.md`, commands, agents, skills, hooks,
+plugins, extensions (`sandbox.config_denied`). A missing one is created empty
+first.
+
+So the daemon does the writing:
+
+- `lrd memory add` inside the sandbox (`LRD_CONFINED` is set in a confined
+  executor's environment) leaves a request in `workspace/memory-spool/`. The
+  daemon records each one through `add_entry`, with its area, budget and
+  duplicate checks, on its 30-second snapshot and before any merge into memory
+  (`memory.apply_spool`). The spool is the task's to write, so nothing in it is
+  followed: a request names `<area>/<topic>` and nothing with `..` or a link in
+  it, its source is always a task's, and a spool that became a link, or a
+  request that is a link or a FIFO, is dropped without being read through.
+  `lrd memory remove` and `lrd skills create` refuse.
+- A dream edits its worktree and never commits. The daemon checks that the
+  worktree is still on the dream's branch, then commits it with the dream's
+  final answer as the message, before admission.
+
+**What runs unconfined around a task does not run in what the task wrote.** The
+verifier runs under the task's own confinement: it executes what the task wrote
+(a `conftest.py`, a Makefile). So does the reproduction triage checks before
+filing a defect, which a judge wrote after reading a run's transcript. A
+profile's `resolve:` command runs from the home directory, not the work
+directory. When a run ends, whatever it left running in the background is
+killed with its process group, and after the verifier, which ran with the same
+grants, the worktree is put back on its branch again. Prompt overrides, which an experiment's branch
+may carry, are rendered in a Jinja sandbox, and a policy is evaluated without
+the builtins that reach the network or the daemon's environment (`http.send`,
+`net.lookup_ip_addr`, `opa.runtime`).
+
+What confinement does not cover: a task may write another task's work directory
+and the board (both content, which the daemon never executes), a process it
+detached from its group (`setsid`) outlives the run, and it signs as
+the instance, since it reads the identity key to sign its commits.
 
 Reads are allowed everywhere until denied. Instances that share a host can
 therefore read each other's memory unless each one's `denyRead` names the others,

@@ -9,12 +9,18 @@ Architecture:
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 # The contract marker (templates/prompts/core_system.md).
 MARKER = "LRD-HEADLINE:"
+
+
+#: Set in a confined executor's environment. What runs under it writes files
+#: and leaves git to the daemon.
+CONFINED = "LRD_CONFINED"
 
 
 @dataclass
@@ -280,6 +286,18 @@ class Executor(ABC):
         #: executor has no idea which instance it belongs to and the identity
         #: is the instance's, not the adapter's.
         self.signing_key: str = ""
+        #: Set for one confined task: the environment its git needs (its own
+        #: object directory) and what the daemon does when the run ends,
+        #: before any git of its own runs there (`settle`).
+        self.task_env: dict[str, str] = {}
+        self.adopt: Callable[[Path], None] | None = None
+
+    def settle(self, work_dir: Path) -> None:
+        """Take in what a confined run left for the daemon: its objects, its
+        branch (`sandbox.adopt`). Called by every adapter as the run ends,
+        before it looks at the work directory with git."""
+        if self.adopt is not None:
+            self.adopt(work_dir)
 
     def wrap(self, args: list[str]) -> list[str]:
         """The command to actually spawn, confined if this instance asked for it.
@@ -318,6 +336,7 @@ class Executor(ABC):
 
         merged = os.environ.copy()
         merged.update(self.env)
+        merged.update(self.task_env)
         # Per-run variables, layered on last. The task's own id travels this
         # way: work an agent hands to a peer mid-task is delegated *on behalf
         # of that task*, and without the id the answer comes back addressed to
@@ -325,10 +344,20 @@ class Executor(ABC):
         # receive.
         merged.update(extra or {})
         merged.update(git_signing_env(self.signing_key, merged))
+        # Inside the sandbox no `.git` is writable, and `lrd memory add` must
+        # not fail for it: it writes the file and the daemon commits it
+        # (`CONFINED`, `capabilities/memory.py`).
+        if self.sandbox:
+            merged[CONFINED] = "1"
+        else:
+            merged.pop(CONFINED, None)
         return merged
 
     async def launch(
-        self, args: list[str], work_dir: Path, extra: dict[str, str] | None = None
+        self,
+        args: list[str],
+        work_dir: Path,  # noqa: ARG002 - the resolver deliberately does not run there
+        extra: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
         """The command and environment to spawn: the profile resolved, then confined.
 
@@ -349,8 +378,11 @@ class Executor(ABC):
         if self.resolve:
             import json
 
+            # Not in the work directory: the resolver runs unconfined, and a
+            # directory a task wrote is where an interpreter looks for code
+            # first (`python -m`, a local `node_modules`, a `.envrc`).
             out, err, rc, timed_out = await run_subprocess(
-                self.resolve, cwd=work_dir, env=env, timeout=RESOLVE_TIMEOUT
+                self.resolve, cwd=Path.home(), env=env, timeout=RESOLVE_TIMEOUT
             )
             command = " ".join(self.resolve)
             if timed_out or rc != 0:
@@ -529,4 +561,9 @@ async def run_subprocess(
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         raise
+    # And on a normal exit: whatever the run left behind in the background
+    # (`cmd &` with its output redirected) would go on writing where the run
+    # could, while the daemon reads and commits what it wrote.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
     return bytes(out_buf), bytes(err_buf), proc.returncode, False

@@ -23,6 +23,7 @@ expensive text LRD sent.
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -434,6 +435,154 @@ def _commit(data_path: str | Path, message: str) -> str:
     return git.commit(message, cwd=base)
 
 
+#: A memory file's name: the index, or `<area>/<topic>[/<topic>...].md`.
+#: Never `..`, never absolute: the name is joined to memory's root.
+_FILE_NAME = re.compile(
+    rf"{re.escape(INDEX)}|(?:{'|'.join(AREAS)})(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)+\.md"
+)
+
+#: Set in a confined executor's environment (`engine.base.CONFINED`).
+CONFINED = "LRD_CONFINED"
+
+#: The longest lesson a confined run may ask for.
+SPOOL_LIMIT = 1000
+
+
+def spool_dir(data_path: str | Path) -> Path:
+    return Path(data_path) / "workspace" / "memory-spool"
+
+
+def _spool(
+    data_path: str | Path, text: str, file: str, source: str, pin: bool, force: bool
+) -> Result[Entry]:
+    """A confined run's `lrd memory add`: a request, applied by the daemon.
+
+    Memory is not writable inside the sandbox: a run that could edit it could
+    drop a pinned entry or write anything at all, past the checks a dream must
+    pass. What it may do is ask for one entry, which the daemon records with
+    `add_entry`'s own checks (`apply_spool`).
+    """
+    import json
+    import uuid
+
+    if len(text) > SPOOL_LIMIT:
+        return Result.fail(f"an entry is one line; this is {len(text)} characters")
+    directory = spool_dir(data_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    request = {"text": text, "file": file, "source": source, "pin": pin, "force": force}
+    (directory / f"{uuid.uuid4().hex}.json").write_text(json.dumps(request))
+    entry = Entry(text=text, file=file, sources=[source], meta={"added": today(), "spooled": "true"})
+    if pin:
+        entry.meta["pin"] = "true"
+    return Result.ok(entry)
+
+
+def apply_spool(data_path: str | Path) -> int:
+    """Record what confined runs asked for (`_spool`); how many were recorded.
+
+    Each request goes through `add_entry` as if typed here: its name, area,
+    budget and duplicate check apply, and its source is a task's whatever
+    the request says. Anything else is dropped.
+
+    The spool is the task's to write, so nothing in it is followed: not the
+    directory if it became a link (a run that pointed it at the keys would
+    have the daemon delete them), not a request that is a link or a FIFO.
+    """
+    import json
+    import stat
+
+    directory = spool_dir(data_path)
+    try:
+        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        if directory.is_symlink():
+            directory.unlink()  # the link, never what it points at
+        return 0
+    requests = []
+    try:
+        for name in sorted(os.listdir(folder)):  # noqa: PTH208 (by descriptor)
+            raw = None
+            try:
+                handle = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder
+                )
+                try:
+                    info = os.fstat(handle)
+                    if stat.S_ISREG(info.st_mode) and info.st_size <= 4 * SPOOL_LIMIT:
+                        raw = json.loads(os.read(handle, 4 * SPOOL_LIMIT + 1))
+                finally:
+                    os.close(handle)
+            except (OSError, ValueError):
+                raw = None
+            try:
+                os.unlink(name, dir_fd=folder)
+            except (IsADirectoryError, PermissionError):
+                import shutil
+
+                shutil.rmtree(name, dir_fd=folder, ignore_errors=True)
+            except OSError:
+                pass
+            if isinstance(raw, dict) and name.endswith(".json"):
+                requests.append(raw)
+    finally:
+        os.close(folder)
+    recorded = 0
+    for raw in requests:
+        text, source = str(raw.get("text", "")), str(raw.get("source", ""))
+        if len(text) > SPOOL_LIMIT:
+            continue
+        added = add_entry(
+            data_path,
+            text,
+            file=str(raw.get("file", INDEX)),
+            source=source if source.startswith("task:") else "task:unknown",
+            pin=raw.get("pin") is True,
+            force=raw.get("force") is True,
+        )
+        recorded += added.success
+    return recorded
+
+
+def commit_pending(data_path: str | Path) -> Result[str]:
+    """Record what confined runs asked for, then commit anything left
+    uncommitted in memory. `ok("")` if nothing was."""
+    apply_spool(data_path)
+    with memory_writer(data_path):
+        return _commit_dirty(data_path)
+
+
+def _commit_dirty(data_path: str | Path) -> Result[str]:
+    import subprocess
+
+    base = root(data_path)
+    if not (base / ".git").exists():
+        return Result.ok("")
+    status = git._run_git("status", "--porcelain", "--untracked-files=all", cwd=base, check=False)
+    if status.returncode != 0:
+        return Result.fail(status.stderr.strip())
+    if not status.stdout.strip():
+        return Result.ok("")
+    files = sorted(
+        {line[3:].split(" -> ")[-1].strip() for line in status.stdout.splitlines() if line.strip()}
+    )
+    try:
+        return Result.ok(
+            git.commit(
+                format_memory_commit(
+                    "learn",
+                    "left uncommitted",
+                    trigger="daemon",
+                    files_touched=files[:10],
+                ),
+                cwd=base,
+            )
+        )
+    except subprocess.CalledProcessError as error:
+        return Result.fail(str(error.stderr or error).strip())
+
+
 def _link_into_index(data_path: str | Path, name: str) -> None:
     """Make sure the index links to `name`, so every file stays reachable."""
     if name == INDEX:
@@ -469,6 +618,10 @@ def add_entry(
         file = f"{file}.md"
     if file != INDEX and file.split("/")[0] not in AREAS:
         return Result.fail(f"{file}: memory files live under {', '.join(AREAS)}/ or in {INDEX}")
+    if not _FILE_NAME.fullmatch(file):
+        return Result.fail(f"{file}: a memory file is named <area>/<topic>, in letters and digits")
+    if os.environ.get(CONFINED):
+        return _spool(data_path, text, file, source, pin, force)
     base = ensure_repo(data_path)
     with memory_writer(data_path):
         duplicate = None if force else find_duplicate(data_path, text)
@@ -489,6 +642,8 @@ def add_entry(
         if pin:
             entry.meta["pin"] = "true"
         path = base / file
+        if any(p.is_symlink() for p in (path, *path.parents) if base in (p, *p.parents)):
+            return Result.fail(f"{file}: a link; memory files are files")
         path.parent.mkdir(parents=True, exist_ok=True)
         existing = path.read_text() if path.exists() else f"# {Path(file).stem}\n\n"
         path.write_text(existing.rstrip() + "\n" + entry.render() + "\n")
@@ -507,6 +662,8 @@ def add_entry(
 
 def remove_entry(data_path: str | Path, file: str, text: str, reason: str) -> Result[Entry]:
     """Remove the entry in `file` whose words match `text`."""
+    if os.environ.get(CONFINED):
+        return Result.fail("a confined run cannot remove memory; dreaming forgets what no run uses")
     if not file.endswith(".md"):
         file = f"{file}.md"
     wanted = " ".join(text.lower().split())

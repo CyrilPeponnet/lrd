@@ -68,6 +68,10 @@ To correct a wrong entry, remove it with the reason and add the right one:
 lrd memory remove world/staging "read-only on Fridays" --reason "changed in October"
 ```
 
+Inside a sandboxed run, `memory add` is recorded by the daemon after the run
+and `memory remove` is refused: add the right entry, and dreaming resolves the
+contradiction against its sources.
+
 ## Dreaming
 
 Every few dozen tasks a dream reads recent transcripts and the memory, adds

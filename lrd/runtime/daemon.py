@@ -116,6 +116,15 @@ class AgentDaemon(
         # data path against the wrong root.
         self.data_path = Path(data_path).resolve()
         self.config = config
+        # Before any git runs: every command this process runs is pinned to
+        # these repositories (`core/git.py`), never to whatever `.git` a
+        # confined run left in a directory the daemon works in.
+        from lrd.core.instance_repo import trust_instance
+
+        trust_instance(
+            self.data_path,
+            *(r for r in (config.target_repo, config.framework_repo) if r),
+        )
 
         # Agent identity (loaded lazily)
         self._agent: Any = None
@@ -140,34 +149,16 @@ class AgentDaemon(
         # property of the profiles: an executor that cannot write its own
         # config directory dies at startup producing nothing, which reads
         # exactly like a confined executor doing as it was told.
+        self._sandbox_writables = self._executor_writables()
+        self._sandbox_config_dirs = self._executor_config_dirs()
+        # The wrapper for work with no directory of its own (the judge, the
+        # evaluator). A task gets one rendered for it (`_sandbox_for`): what
+        # it may write in git depends on the worktree it runs in.
         self._pool.sandbox = wrapper_argv(
-            config.sandbox, self.data_path, self._executor_writables()
-        )
-        # A second wrapper, for the one class of work that must write the
-        # framework's `.git`: a repair task's worktree commits go there. An
-        # ordinary task has no business in it, and the difference is not
-        # theoretical — under a single wrapper the sandbox correctly refused
-        # every edit to the framework's *files* (the executor tried `chmod`
-        # and `xattr` and got nowhere) and then committed to its `main`
-        # anyway, because `git commit` needs only the index.
-        self._pool.sandbox_repair = wrapper_argv(
-            config.sandbox,
-            # Resolved: srt runs from the task's worktree, where a relative
-            # path to its settings file names nothing
-            self.data_path,
-            self._executor_writables(for_repair=True),
-            variant="repair",
-        )
-        # A third, for evolution proposals, whose worktree is the *instance*
-        # repository's: `git commit` there writes the instance's `.git`. Under
-        # the ordinary wrapper a confined proposer found the defect, edited
-        # the tool, and then hit EPERM on the commit — and a proposal that
-        # commits nothing is retired, so the diagnosis was thrown away.
-        self._pool.sandbox_evolution = wrapper_argv(
             config.sandbox,
             self.data_path,
-            self._executor_writables(for_evolution=True),
-            variant="evolution",
+            self._sandbox_writables,
+            config_dirs=self._sandbox_config_dirs,
         )
         self._evaluator: Evaluator | None = None
 
@@ -384,6 +375,20 @@ class AgentDaemon(
             lock.close()
             return
 
+        # Memory and state worktrees, checked (and re-linked if the instance
+        # was copied) before anything writes the board or commits. A
+        # directory in the way is refused by `attach`, which says what to do.
+        from lrd.capabilities.memory import ensure_repo
+        from lrd.core import staterepo
+
+        try:
+            ensure_repo(self.data_path)
+            staterepo.ensure(self.data_path)
+        except RuntimeError as error:
+            print(f"Error: {error}")
+            lock.close()
+            return
+
         from lrd.core.console import info
 
         info(
@@ -398,14 +403,6 @@ class AgentDaemon(
             from lrd.core.console import warn
 
             warn(f"Re-queued {len(stale)} task(s) orphaned in 'running' by a previous daemon")
-
-        # Memory and state worktrees, checked (and re-linked if the instance
-        # was copied) before anything commits to them.
-        from lrd.capabilities.memory import ensure_repo
-        from lrd.core import staterepo
-
-        ensure_repo(self.data_path)
-        staterepo.ensure(self.data_path)
 
         # The commit index, rebuilt on startup exactly as its module says it
         # is. It never was: nothing called `rebuild_index`, so `index.json`
@@ -449,11 +446,9 @@ class AgentDaemon(
                 # People hear about the board from `.bbs/inbox/notifications`,
                 # derived here (and by the gateway); idempotent, so the two
                 # never repeat an entry. Nothing to do on an instance with
-                # nobody to tell.
-                if (
-                    time.monotonic() - self._last_notify >= NOTIFY_INTERVAL
-                    and (self.data_path / ".bbs" / "people.json").exists()
-                ):
+                # nobody to tell: the file alone says nothing, since the
+                # sandbox stands an empty one up to deny it (`EMPTY`).
+                if time.monotonic() - self._last_notify >= NOTIFY_INTERVAL:
                     self._last_notify = time.monotonic()
                     await self._guarded("notifications", self._notify)
 
@@ -519,9 +514,10 @@ class AgentDaemon(
             await self._shutdown()
 
     async def _notify(self) -> None:
-        from lrd.federation import notify
+        from lrd.federation import notify, people
 
-        await asyncio.to_thread(notify.sync, self.data_path)
+        if await asyncio.to_thread(people.everyone, self.data_path):
+            await asyncio.to_thread(notify.sync, self.data_path)
 
     async def _auto_approve(self) -> None:
         """Release queued work this instance may run without a human."""

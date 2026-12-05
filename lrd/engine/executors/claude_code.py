@@ -248,6 +248,7 @@ class ClaudeCodeExecutor(Executor):
             stdout, stderr, returncode, timed_out = await run_subprocess(
                 argv, cwd=work_dir, env=env, timeout=kwargs.get("timeout")
             )
+            self.settle(work_dir)
 
             files_modified = self._diff_snapshots(before, self._git_snapshot(work_dir))
 

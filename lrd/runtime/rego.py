@@ -48,6 +48,65 @@ def opa_path() -> str:
     return shutil.which("opa") or ""
 
 
+#: Builtins a policy may not call. A policy is written by evolution and run
+#: by the daemon, unconfined: these would let it reach the network, or read
+#: the daemon's environment (`opa.runtime().env`) and its secrets.
+DENIED_BUILTINS = frozenset({"http.send", "net.lookup_ip_addr", "opa.runtime"})
+
+_capabilities_file: list[str] = []
+
+
+def capabilities() -> str:
+    """A capabilities file for this `opa` without `DENIED_BUILTINS`, or "".
+
+    Written once per process, where no confined run may write: the
+    instance's `workspace/sandbox/` (`engine.sandbox.protected`), never a
+    temp dir, which the sandbox makes writable and in which a run could put
+    the builtins back.
+    """
+    if _capabilities_file:
+        return _capabilities_file[0]
+    opa = opa_path()
+    if not opa:
+        return ""
+    try:
+        done = subprocess.run(
+            [opa, "capabilities", "--current"], capture_output=True, text=True, timeout=TIMEOUT
+        )
+        current = json.loads(done.stdout) if done.returncode == 0 else None
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        current = None
+    if not isinstance(current, dict) or not isinstance(current.get("builtins"), list):
+        return ""
+    current["builtins"] = [
+        b for b in current["builtins"] if b.get("name") not in DENIED_BUILTINS
+    ]
+    import os
+    import tempfile
+
+    from lrd.core.staterepo import write_atomic
+
+    text = json.dumps(current)
+    path = Path(os.environ.get("LRD_DATA_PATH") or "/nonexistent") / "workspace" / "sandbox"
+    path = path / "opa-capabilities.json"
+    try:
+        write_atomic(path, text)
+    except OSError:
+        # No instance, or this process is itself confined: then a run's own
+        # temp dir is as far as what it writes reaches anyway.
+        path = Path(tempfile.mkdtemp(prefix="lrd-opa-")) / "capabilities.json"
+        path.write_text(text)
+    _capabilities_file.append(str(path))
+    return str(path)
+
+
+def _restricted(opa: str, command: str) -> list[str] | None:
+    """`opa <command> --capabilities <restricted>`, or None if it cannot be
+    restricted: then nothing is evaluated."""
+    restricted = capabilities()
+    return [opa, command, "--capabilities", restricted] if restricted else None
+
+
 def contract_dir() -> Path | None:
     """The framework's own contract and guard — Tier 0, never an instance's."""
     try:
@@ -79,7 +138,7 @@ class Bundle:
         return any(self.rules_dir.glob("*.rego")) or (self.rules_dir / "rules.json").is_file()
 
     def _args(self) -> list[str]:
-        args = [opa_path(), "eval", "-I", "-f", "raw"]
+        args = [*(_restricted(opa_path(), "eval") or []), "-I", "-f", "raw"]
         if self.contract is not None:
             args += ["-d", str(self.contract)]
         # The instance's half second, so a rule it defines is loaded after the
@@ -98,6 +157,8 @@ class Bundle:
         """
         if not opa_path():
             return None, "opa is not installed"
+        if not capabilities():
+            return None, "cannot restrict opa's builtins (`opa capabilities --current`)"
         try:
             done = subprocess.run(
                 [*self._args(), path],
@@ -165,7 +226,10 @@ def verify(rules_dir: str | Path) -> tuple[bool, str]:
     opa = opa_path()
     if not opa:
         return False, "opa is not installed"
-    args = [opa, "check", "--strict"]
+    restricted = _restricted(opa, "check")
+    if restricted is None:
+        return False, "cannot restrict opa's builtins (`opa capabilities --current`)"
+    args = [*restricted, "--strict"]
     if bundle.contract is not None:
         args.append(str(bundle.contract))
     args.append(str(bundle.rules_dir))
@@ -184,7 +248,10 @@ def test(rules_dir: str | Path) -> tuple[bool, str]:
     opa = opa_path()
     if not opa or not any(Path(rules_dir).glob("*_test.rego")):
         return True, ""
-    args = [opa, "test"]
+    restricted = _restricted(opa, "test")
+    if restricted is None:
+        return False, "cannot restrict opa's builtins (`opa capabilities --current`)"
+    args = restricted
     if bundle.contract is not None:
         args.append(str(bundle.contract))
     args.append(str(bundle.rules_dir))

@@ -207,6 +207,7 @@ class PiExecutor(Executor):
             stdout, stderr, returncode, timed_out = await run_subprocess(
                 argv, cwd=work_dir, env=env, timeout=kwargs.get("timeout")
             )
+            self.settle(work_dir)
             if timed_out:
                 return ExecutorResult(
                     task_id=task_id,

@@ -8,6 +8,7 @@ else; LRD's extras belong under `metadata`.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -62,6 +63,12 @@ def cmd_skills_create(args: argparse.Namespace) -> int:
         err("Empty content: pass --content TEXT, or --content - to read stdin.")
         return 1
 
+    if os.environ.get("LRD_CONFINED"):
+        err(
+            "Skills are part of the harness, which a confined run cannot change in place:"
+            " record the procedure with `lrd memory add --file procedures/<topic>`."
+        )
+        return 1
     skill = create_skill(
         skills_path=Path(args.data_path) / "skills",
         name=args.name,

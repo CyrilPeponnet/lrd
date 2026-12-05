@@ -507,7 +507,6 @@ def load_experiments(data_path: str | Path) -> dict[str, Experiment]:
 
     root = instance_root(data_path)
     experiments: dict[str, Experiment] = {}
-    relocated = False
     for name, entry in raw.items():
         try:
             exp = Experiment(**entry)
@@ -515,11 +514,12 @@ def load_experiments(data_path: str | Path) -> dict[str, Experiment]:
             continue
         if root and not _branch_exists(root, exp.branch):
             continue  # branch gone (merged/killed elsewhere) — drop
-        if root and not Path(exp.worktree).is_dir() and _reopen_worktree(root, data_path, exp):
-            relocated = True
+        if root and not Path(exp.worktree).is_dir():
+            # Found again in memory only: a load is not a write, and its
+            # callers do not all hold the harness lock. The next save
+            # records the new path.
+            _reopen_worktree(root, data_path, exp)
         experiments[name] = exp
-    if relocated:
-        save_experiments(data_path, experiments)
     return experiments
 
 
@@ -529,9 +529,19 @@ def _reopen_worktree(root: Path, data_path: Path, exp: Experiment) -> bool:
     The registry travels with the instance (on `state`) and the branch does
     too, but a worktree is host-local: after `lrd clone` the experiment named a
     directory on the old host, took no traffic, and held the only experiment
-    slot until it aged out.
+    slot until it aged out. After a move (`mv` of the whole instance) the
+    worktree is still there and still linked, relatively, at its new place:
+    it is adopted rather than checked out again over itself.
     """
     worktree = _worktrees_root(data_path) / exp.name
+    if worktree.is_dir():
+        # Links written absolute name the old place; `repair` from the new
+        # one rewrites both ends from the repository's side.
+        git._run_git("worktree", "repair", str(worktree), cwd=root, check=False)
+        if git.get_current_branch(cwd=worktree) != exp.branch:
+            return False
+        exp.worktree = str(worktree)
+        return True
     git._run_git("worktree", "prune", cwd=root, check=False)
     worktree.parent.mkdir(parents=True, exist_ok=True)
     if not git.worktree_add(worktree, exp.branch, cwd=root):
@@ -553,10 +563,9 @@ def save_experiments(data_path: str | Path, experiments: dict[str, Experiment]) 
 
 def instance_root(data_path: str | Path) -> Path | None:
     """Root of the git repo enclosing the data dir (the instance repo)."""
-    result = git._run_git("rev-parse", "--show-toplevel", cwd=data_path, check=False)
-    if result.returncode != 0:
-        return None
-    return Path(result.stdout.strip())
+    from lrd.core.instance_repo import enclosing
+
+    return enclosing(data_path)
 
 
 def allowed_harness_paths(root: Path, data_path: Path) -> tuple[str, ...]:

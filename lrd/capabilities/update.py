@@ -53,7 +53,7 @@ def _run_git(
     cwd: str | Path,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a git command.
+    """Run a git command, pinned and hardened like every other (`core.git`).
 
     Args:
         *args: Git command arguments.
@@ -63,13 +63,9 @@ def _run_git(
     Returns:
         Completed process result.
     """
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=check,
-    )
+    from lrd.core import git
+
+    return git._run_git(*args, cwd=cwd, check=check)
 
 
 def _run_git_subtree(
@@ -85,13 +81,7 @@ def _run_git_subtree(
     Returns:
         Completed process result.
     """
-    return subprocess.run(
-        ["git", "subtree", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return _run_git("subtree", *args, cwd=cwd)
 
 
 def _get_remote_commit_count(

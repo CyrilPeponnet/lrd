@@ -61,6 +61,9 @@ def _clone(url: str, target: Path, mnemonic: str | None) -> Result[CloneReport]:
         return Result.fail(f"git clone failed: {cloned.stderr.strip()}")
     report = CloneReport(path=target)
     data = target / "data"
+    if git.trusted():
+        # Made here, by this process (as `git.init` does for what it makes).
+        git.trust(target / ".git")
 
     from lrd.identity.agent import load_agent
 
@@ -108,11 +111,12 @@ def _clone(url: str, target: Path, mnemonic: str | None) -> Result[CloneReport]:
 def _unpack_transcripts(home: Path, into: Path) -> int:
     import subprocess
 
+    args = ("archive", "--format=tar", f"origin/{instance_remote.TRANSCRIPT_BRANCH}")
+    env = git._environment(args, home, None)
+    if isinstance(env, str):
+        return 0
     archived = subprocess.run(
-        ["git", "archive", "--format=tar", f"origin/{instance_remote.TRANSCRIPT_BRANCH}"],
-        cwd=home,
-        capture_output=True,
-        check=False,
+        ["git", *git.SAFE, *args], cwd=home, env=env, capture_output=True, check=False
     )
     if archived.returncode != 0:
         return 0

@@ -229,6 +229,25 @@ class TestDaemon:
 
         assert {"main", "memory", "state"} <= _refs(bare)
 
+    def test_a_directory_in_the_way_is_explained_not_raised(
+        self, instance: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Catches: the daemon dying on `attach`'s refusal with a traceback."""
+        import shutil
+
+        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
+
+        daemon = AgentDaemon(instance, DaemonConfig())
+        _git(instance.parent, "worktree", "remove", "--force", str(instance / "memory"))
+        shutil.rmtree(instance / "memory", ignore_errors=True)
+        (instance / "memory").mkdir()
+        (instance / "memory" / "MEMORY.md").write_text("# copied by hand\n")
+
+        asyncio.run(asyncio.wait_for(daemon.run(), timeout=30))
+
+        assert "refusing to move or overwrite" in capsys.readouterr().out
+        assert (instance / "memory" / "MEMORY.md").read_text() == "# copied by hand\n"
+
 
 class TestTwoHosts:
     """The checks that stand in for a lease: a stale copy may not start, and a

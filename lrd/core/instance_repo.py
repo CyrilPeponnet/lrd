@@ -19,6 +19,7 @@ standalone repos.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -37,14 +38,79 @@ def root(data_path: str | Path) -> Path | None:
     branches of the framework, and push the framework's `main` as the
     instance. Such a data directory keeps standalone repos.
     """
-    result = git._run_git("rev-parse", "--show-toplevel", cwd=data_path, check=False)
-    if result.returncode != 0:
+    home = enclosing(data_path)
+    if home is None:
         return None
-    home = Path(result.stdout.strip())
-    ignored = git._run_git(
-        "check-ignore", "-q", str(Path(data_path).absolute()), cwd=home, check=False
-    )
+    # The directory, and a file in it: `data/*` and `data/**` ignore what is
+    # inside and not the directory. A tracked `agent.md` is never reported
+    # ignored, whatever the patterns, which is right: it is the instance's.
+    data = Path(data_path).absolute()
+    ignored = git._run_git("check-ignore", str(data), str(data / "agent.md"), cwd=home, check=False)
     return None if ignored.returncode == 0 else home
+
+
+def enclosing(data_path: str | Path) -> Path | None:
+    """The repository the data directory sits in, found without asking git.
+
+    Git would start at the data directory itself, where a `.git` a confined
+    run planted would answer first. An instance's data directory is never a
+    repository's root, so the search starts above it, and only a real `.git`
+    directory counts.
+    """
+    data = Path(data_path).absolute()
+    for directory in data.parents:
+        link = directory / ".git"
+        if link.is_symlink() or link.is_file():
+            return None
+        if link.is_dir():
+            return Path(os.path.realpath(directory))
+    return None
+
+
+def trust_instance(data_path: str | Path, *also: str | Path) -> None:
+    """Pin this process's git to the instance's repositories (`git.trust`).
+
+    Read from the layout, before any command runs: the enclosing repository
+    (the instance repo, or the framework around a development instance),
+    memory and the board when they are standalone, the fleet's bare repo, and
+    whatever the caller adds (the target repository, the framework checkout).
+    """
+    data = Path(data_path).absolute()
+    commons: list[Path] = []
+    if (home := enclosing(data)) is not None:
+        commons.append(home / ".git")
+    for standalone in (data / "memory" / ".git", data / ".bbs" / ".git"):
+        if standalone.is_dir() and not standalone.is_symlink():
+            commons.append(standalone)
+    commons.append(data / "workspace" / "fleet" / "repo.git")
+    for repo in also:
+        if (common := common_of(Path(repo).expanduser().absolute())) is not None:
+            commons.append(common)
+    git.trust(*commons)
+
+
+def common_of(repo: Path) -> Path | None:
+    """The common git directory of the repository checked out at `repo`.
+
+    Its `.git` directory, or for a linked worktree (a `.git` file) the
+    directory its `commondir` names. Read once, at startup, for a repository
+    the operator configured; nothing a task writes is read here.
+    """
+    dot = repo / ".git"
+    if dot.is_dir():
+        return dot
+    try:
+        line = dot.read_text().strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = (repo / line.removeprefix("gitdir:").strip()).resolve()
+    try:
+        common = (gitdir / "commondir").read_text().strip()
+    except OSError:
+        return gitdir
+    return (gitdir / common).resolve()
 
 
 #: Never committed on any branch: what belongs to one host only.

@@ -41,11 +41,10 @@ EOF
 
 `--content -` reads stdin, which is how you pass a real multi-line body.
 Skills land in `$LRD_DATA_PATH/skills/domain/<name>/SKILL.md`; the directory
-is the category. Commit it — skills are part of the harness, not memory:
-
-```bash
-cd data && git add skills/ && git commit -m "evolve: add rollout-canary skill"
-```
+is the category. Skills are part of the harness, not memory, so a run under
+the daemon's sandbox cannot write them: there, record the procedure with
+`lrd memory add --file procedures/<topic>`, and it becomes a skill through an
+experiment that passes the gate.
 
 ## What makes a skill worth writing
 

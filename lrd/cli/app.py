@@ -175,6 +175,20 @@ def _export_environment(data_path: str, config: str = "") -> None:
         os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else bin_dir
 
 
+def _trust_instance(data_path: str) -> None:
+    """Pin this process's git to the instance's repositories, if there is one.
+
+    The CLI runs git in the same worktrees the daemon does (`core/git.py`).
+    Not before an instance exists: `lrd create` and `lrd clone` make the
+    repositories they then work in.
+    """
+    if not (Path(data_path) / "agent.md").exists():
+        return
+    from lrd.core.instance_repo import trust_instance
+
+    trust_instance(data_path)
+
+
 def main(argv: list[str] | None = None, registry: Registry | None = None) -> int:
     """Parse, dispatch, return an exit code."""
     reg = registry or REGISTRY
@@ -210,6 +224,7 @@ def main(argv: list[str] | None = None, registry: Registry | None = None) -> int
 
     args = parser.parse_args(argv)
     _export_environment(getattr(args, "data_path", "data"), getattr(args, "config", ""))
+    _trust_instance(getattr(args, "data_path", "data"))
 
     target = resolve(args, reg)
 

@@ -7,6 +7,7 @@ methods are typed `self: AgentDaemon` and see the whole daemon.
 from __future__ import annotations
 
 import asyncio
+import shlex
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -212,7 +213,9 @@ class TasksMixin:
                     max_attempts=(
                         max(2, self.config.max_gate_retries + 1)
                         if job
-                        else 1 if self.config.gate_strategy in SECOND_ROUNDS else None
+                        else 1
+                        if self.config.gate_strategy in SECOND_ROUNDS
+                        else None
                     ),
                 )
                 passed = (result.metadata.get("gate") or {}).get("passed")
@@ -239,6 +242,7 @@ class TasksMixin:
                         forget_after=self.config.forget_after,
                         trial_pairs=self.config.dream_trial_pairs,
                         gate_values=gate_values(self.data_path),
+                        report=result.summary,
                     )
                 if merge_result.success and merge_result.value is not None:
                     counts = merge_result.value.summary()
@@ -738,9 +742,9 @@ class TasksMixin:
         attempts = max_attempts or max(len(ladder), self.config.max_gate_retries + 1)
         feedback = ""
         resume = self._resume_plan(task, self._pool.get(ladder[0]))
-        # Only a repair task may write the framework's `.git`; everything else
-        # gets the wrapper that cannot. See `ExecutorPool.get`.
-        confinement = self._sandbox_for(task)
+        # What this task may write in git follows from where it works
+        # (`_sandbox_for`); the gate runs under the same confinement.
+        confinement = self._sandbox_for(task, work_dir)
         executor = self._pool.get(ladder[0], sandbox=confinement)
 
         # Skills the harness may discover for itself, outside the repo it is
@@ -765,6 +769,9 @@ class TasksMixin:
                 _charge_earlier(previous, earlier, executor.parse_transcript(previous.output or ""))
             running = ladder[min(attempt, len(ladder) - 1)]
             executor = self._pool.get(running, sandbox=confinement)
+            rejected: list[str] = []
+            if confinement:
+                self._confine_git(executor, work_dir, rejected)
             first_resumed = attempt == 0 and resume is not None
             notes = ""
             if deliver_notes and self._bbs is not None:
@@ -798,6 +805,14 @@ class TasksMixin:
                 ),
             )
 
+            if confinement:
+                executor.settle(work_dir)  # an adapter that never did
+                if rejected:
+                    result.outcome = "failure"
+                    result.summary = f"its branch was refused: {rejected[0]}"
+                    result.metadata["git_refused"] = rejected[0]
+                    return result
+
             if not task.verifier:
                 return result
 
@@ -812,7 +827,36 @@ class TasksMixin:
                     " [dim]— it is grading another tree[/dim]"
                 )
 
-            gate = run_command(task.verifier, cwd=work_dir, timeout=self.config.gate_timeout)
+            # Confined like the run it grades: the gate executes what the task
+            # wrote (a `conftest.py`, a test file, a Makefile), and run
+            # unconfined it would be the task's code outside the sandbox.
+            gate = run_command(
+                shlex.join([*confinement, "bash", "-c", task.verifier])
+                if confinement
+                else task.verifier,
+                cwd=work_dir,
+                timeout=self.config.gate_timeout,
+                # And with the run's environment (`LRD_CONFINED`, its signing
+                # settings), less its object directory, already taken in.
+                env=(
+                    {
+                        k: v
+                        for k, v in executor.subprocess_env().items()
+                        if k not in executor.task_env
+                    }
+                    if confinement
+                    else None
+                ),
+            )
+            if confinement:
+                # The gate ran with the run's grants: its `HEAD` is put back
+                # on its branch before anything reads the deliverable.
+                executor.settle(work_dir)
+                if rejected:
+                    result.outcome = "failure"
+                    result.summary = f"its branch was refused: {rejected[0]}"
+                    result.metadata["git_refused"] = rejected[0]
+                    return result
             previous = result
             if earlier:
                 result.metadata["earlier_attempts"] = dict(earlier)

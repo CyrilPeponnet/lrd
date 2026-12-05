@@ -12,6 +12,7 @@ class GateFakeExecutor(Executor):
     """Records calls; optionally creates a file on the Nth attempt."""
 
     def __init__(self, create_file_on_attempt: int | None = None):
+        super().__init__()
         self.goals: list[str] = []
         self.task_ids: list[str] = []
         self.create_file_on_attempt = create_file_on_attempt
@@ -519,3 +520,33 @@ class TestARetryIsPartOfWhatTheTaskCost:
         daemon._record_step_counts(result, fake.parse_transcript(result.output))
         assert result.metadata["usage"]["tool_calls"] == 3
         assert "earlier_attempts" not in result.metadata
+
+
+class TestTheGateIsConfinedLikeTheRun:
+    """Catches: the verifier running unconfined in a tree the task wrote,
+    where it executes the task's code (a `conftest.py`, a Makefile)."""
+
+    async def test_the_verifier_runs_inside_the_task_s_wrapper(self, temp_dir: Path) -> None:
+        fake = GateFakeExecutor()
+        daemon = AgentDaemon(
+            temp_dir / "data",
+            DaemonConfig(max_gate_retries=0, sandbox=["env", "LRD_GATE_CONFINED=1"]),
+        )
+        daemon._pool.register("fake", fake)
+        daemon._pool.default = "fake"
+
+        result = await daemon._execute_with_gate(
+            _task(verifier='test "$LRD_GATE_CONFINED" = 1'), temp_dir, "", []
+        )
+
+        assert result.metadata["gate"]["passed"] is True
+
+    async def test_an_unconfined_instance_runs_it_as_written(self, temp_dir: Path) -> None:
+        fake = GateFakeExecutor()
+        daemon = _daemon(temp_dir, fake, retries=0)
+
+        result = await daemon._execute_with_gate(
+            _task(verifier='test -z "$LRD_GATE_CONFINED"'), temp_dir, "", []
+        )
+
+        assert result.metadata["gate"]["passed"] is True

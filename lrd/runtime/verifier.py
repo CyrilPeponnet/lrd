@@ -326,7 +326,9 @@ def critique(verifier: str) -> list[str]:
     return escapes_workdir(verifier) + discloses_answer(verifier) + hides_exit_status(verifier)
 
 
-def reproduces(verifier: str, cwd: str | Path, timeout: int = 300) -> tuple[bool, str]:
+def reproduces(
+    verifier: str, cwd: str | Path, timeout: int = 300, wrapper: list[str] | None = None
+) -> tuple[bool, str]:
     """Does this verifier currently FAIL? That is what makes it a reproduction.
 
     A repair task carries a gate that demonstrates the defect: it must fail
@@ -355,13 +357,20 @@ def reproduces(verifier: str, cwd: str | Path, timeout: int = 300) -> tuple[bool
     something ran and reported the absence. Only a verifier that failed to
     launch exits 127, and a verifier that failed to launch tested nothing.
 
+    `wrapper` is the confinement to run it in: a reproduction the daemon
+    checks was written by a judge that read a run's transcript, so it runs
+    no less confined than that run did.
+
     Returns (reproduces, output).
     """
+    import shlex
+
     from lrd.core.process import run_command
 
     if not verifier.strip():
         return False, "no verifier given"
-    result = run_command(verifier, cwd=str(cwd), timeout=timeout)
+    command = shlex.join([*wrapper, "bash", "-c", verifier]) if wrapper else verifier
+    result = run_command(command, cwd=str(cwd), timeout=timeout)
     if result.timed_out:
         return False, f"the reproduction timed out after {timeout}s — it proves nothing"
     if result.returncode == 127:

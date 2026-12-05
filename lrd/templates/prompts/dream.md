@@ -1,9 +1,10 @@
 Dream: turn this instance's recent work into memory.
 
 Your working directory is a git worktree of the memory repository, on its own
-branch. Edit files here directly and commit here; never use `lrd memory`
-commands, which write to the main checkout. When you finish, your branch is
-checked mechanically and merged only if it passes.
+branch. Edit files here directly and do not commit: the daemon commits what
+you leave here, with your final answer as the message. Never use `lrd memory`
+commands, which write to the main checkout. When you finish, your edits are
+checked mechanically and merged only if they pass.
 
 ## The format
 
@@ -35,8 +36,8 @@ Optional keys in the same brackets: `pin: true`, `seen: <n>`. Files link with
 ## Do, in order
 {% if rows %}
 0. **Tabulate before you write.** For every run that failed its check, and
-   any passed run that did something unusual, write one row in your commit
-   body: `task:<id> | what the run did that mattered | effect`, where effect is
+   any passed run that did something unusual, write one row in your final
+   answer: `task:<id> | what the run did that mattered | effect`, where effect is
    `helped`, `hurt`, `no observed effect` or `confounded`. Prefer
    `confounded` whenever more than one thing changed or you are inferring. A
    lesson may be written only from rows that are not `confounded`; if none
@@ -77,10 +78,10 @@ Optional keys in the same brackets: `pin: true`, `seen: <n>`. Files link with
 - No pinned entry removed; no entry a recent run used removed. Moving or
   merging an entry is fine as long as its words survive.
 
-Before you commit, run `lrd memory check --dir .` here and fix everything it
+Before you finish, run `lrd memory check --dir .` here and fix everything it
 reports until it says "no problems" — it is the same check admission runs, and
 a dream that fails it is thrown away whole.
 
-Commit with a message `dream: <what changed, ≤ 50 chars>` and a body listing
-counts added / merged / removed. If nothing is worth changing, commit nothing
-and say so.
+End your answer with a line `dream: <what changed, ≤ 50 chars>`, then counts
+added / merged / removed. If nothing is worth changing, change nothing and say
+so.

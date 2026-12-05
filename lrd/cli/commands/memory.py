@@ -126,6 +126,8 @@ def cmd_memory_add(args: argparse.Namespace) -> int:
         return 1
     entry = added.value
     again = f" (seen {entry.meta['seen']}x)" if "seen" in entry.meta else ""
+    if entry.meta.get("spooled"):
+        again = " (recorded by the daemon after this run)"
     ok(f"{escape(entry.file)}: {escape(entry.text[:80])}{again}")
     return 0
 

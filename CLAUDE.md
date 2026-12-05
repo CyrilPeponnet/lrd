@@ -159,7 +159,10 @@ The design is `docs/DESIGN.md`, "Memory".
   `.bbs/runlog/<day>.jsonl` on the `state` branch),
   transcripts and results.
 - **Runs do not write notes.** `lrd memory add` is for what a person asked to
-  remember. Everything else is the job of dreaming.
+  remember. Everything else is the job of dreaming. Under the sandbox memory
+  is not writable: `memory add` spools a request the daemon records through
+  `add_entry` (`memory.apply_spool`), and a dream's worktree is committed by
+  the daemon (see "Executor confinement").
 - Forgetting needs usage, and usage is a `memory_used` run-log event, never a
   field in memory. A dream may remove an unpinned entry only if no run in
   `forget_after` used it.
@@ -246,8 +249,8 @@ harness better on average?" Don't use one loop's instrument on the other.
   answer overwrites `goal_met` (`evaluator_overruled`), and a gated task never
   gets the no-commit waiver. A `null` falls back rather than counting as either
   answer.
-- **Verifier**: runs in the daemon's process with `cwd=work_dir` (the task's
-  worktree), not in the sandbox. On failure its **command string and output are
+- **Verifier**: runs with `cwd=work_dir` (the task's worktree), under the task's
+  own confinement when the sandbox is on: it executes what the task wrote. On failure its **command string and output are
   fed back to the executor**, so a gate that contains the expected answer gives
   the answer away. Put private checks behind a script
   (`python3 /elsewhere/check.py`). `runtime/verifier.py` warns about
@@ -257,7 +260,8 @@ harness better on average?" Don't use one loop's instrument on the other.
 - **The prompt follows the tools**: a harness without a shell gets no commit,
   memory or fleet instructions (`identity.agent.harness_has_shell`, decided per arm).
 - **A profile may resolve its launch** with `resolve: "<cmd>"`. That command runs
-  outside the sandbox on every launch and prints `{"args": [...], "env": {...}}`.
+  outside the sandbox on every launch, from the home directory (never the work
+  dir), and prints `{"args": [...], "env": {...}}`.
 
 ## Tasks, signatures, people
 
@@ -308,13 +312,36 @@ enforcement. The daemon banner says which mode is running.
 
 - `settings:` is passed verbatim to the runtime (`srt` by default). A raw argv
   string or list selects another wrapper. LRD validates none of it.
-- LRD **adds** to `allowWrite`: the data dir, the target repo, temp dirs, each
-  profile's executor config dir, and the framework's `.git` when
-  `enable_self_repair` is on. It **adds** to `denyWrite`: `.bbs/trust.json`,
-  `.bbs/people.json`, and the git paths that reach outside the sandbox
-  (`.git/config`, `hooks`, `info`, the state worktree's gitdir;
-  `sandbox._git_control`). When memory is a worktree it adds the instance's
-  `.git` to `allowWrite`, so a confined commit to memory works.
+- LRD **adds** to `allowWrite`: the data dir, temp dirs and each profile's
+  executor config dir. The settings are rendered **per task**
+  (`_sandbox_for(task, work_dir)`, `workspace/sandbox/`).
+- **A task writes files, and in git only its own branch.** The branch comes
+  from the layout (`sandbox.task_branch`), **never from `HEAD`**. It may write
+  its worktree's gitdir, that one ref, and a private object directory
+  (`GIT_OBJECT_DIRECTORY`); the daemon takes the objects in by content after
+  the run (`executor.settle` → `git.adopt_objects`) and fails the run if its
+  branch is not whole. Every trusted repository is otherwise denied outright,
+  object store included, and so is what the daemon executes or decides by:
+  the policy, `agent.md`, keys, trust, people, the registries, the run log,
+  the sandbox settings, the daemon's work areas except the task's own, and
+  memory, `skills/`, `tools/`, `prompts/` (`sandbox.protected`). A
+  repository inside a writable root other than the data dir gets no grant and
+  is denied whole. Create a denied path before denying it: srt on Linux
+  stands an empty file up on the host for a missing one.
+- Executor config dirs (`~/.claude`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`)
+  are writable, less what the operator's own sessions load and run: settings,
+  `CLAUDE.md`, commands, agents, skills, hooks, plugins (`config_denied`).
+- **Never follow what a task wrote.** The daemon reads the memory spool with
+  `O_NOFOLLOW`, never trusts a request's source, and memory file names are
+  `<area>/<topic>` (`memory._FILE_NAME`), never `..` or a link.
+- **The daemon's git is pinned.** `instance_repo.trust_instance` (daemon init,
+  CLI start) names the repositories; `core.git._run_git` then sets `GIT_DIR`
+  from their records (`locate`) and refuses anything else, with fsmonitor,
+  hooks and submodules off. Never call `git` through `subprocess` directly.
+- **Nothing a run wrote is executed unconfined.** The verifier and triage's
+  reproduction run inside the wrapper; prompts render in a Jinja
+  `SandboxedEnvironment`; opa runs with `--capabilities` minus `http.send`,
+  `net.lookup_ip_addr` and `opa.runtime` (`rego.DENIED_BUILTINS`).
 - At startup the daemon probes the wrapper with `true` and refuses to start,
   printing the runtime's own error, if the wrapper fails.
 - **Reads are allowed everywhere until denied.** To separate instances on one

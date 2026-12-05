@@ -9,6 +9,16 @@ from typing import Any
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _plain_git() -> Generator[None, None, None]:
+    """Each test starts with git unpinned (`core.git.trust` is per process)."""
+    from lrd.core import git
+
+    git.forget_trust()
+    yield
+    git.forget_trust()
+
+
 @pytest.fixture
 def temp_dir() -> Generator[Path, None, None]:
     """Create a temporary directory."""

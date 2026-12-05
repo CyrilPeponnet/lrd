@@ -131,7 +131,26 @@ class TestPropose:
 
         assert Path(reopened.worktree).is_dir()
         assert git.get_current_branch(cwd=Path(reopened.worktree)) == "evolve/moved"
+        # A load is not a write: its callers do not all hold the harness lock
+        assert json.loads(registry.read_text())["moved"]["worktree"] == "/old/host/worktrees/moved"
+        save_experiments(instance, {"moved": reopened})
         assert json.loads(registry.read_text())["moved"]["worktree"] == reopened.worktree
+
+    def test_an_instance_moved_whole_keeps_its_experiment(self, instance: Path) -> None:
+        """Catches: after `mv` of the instance, the worktree is still there and
+        linked, `worktree add` over it fails, and the experiment is lost."""
+        exp = propose_experiment(instance, "carried").value
+        assert exp is not None
+        root = instance_root(instance)
+        assert root is not None
+        moved_root = root.parent / "elsewhere"
+        root.rename(moved_root)
+        moved = moved_root / instance.resolve().relative_to(root.resolve())
+
+        found = load_experiments(moved)["carried"]
+
+        assert Path(found.worktree).is_relative_to(moved_root)
+        assert git.get_current_branch(cwd=Path(found.worktree)) == "evolve/carried"
 
 
 class TestImmutableBase:
@@ -899,6 +918,11 @@ class TestHypothesisProvenance:
         data = tmp_path / "data"
         data.mkdir()
         daemon = AgentDaemon(data, DaemonConfig())
+        # A stand-in for a worktree of the instance repo, which the daemon
+        # would trust; any other repository it refuses (`core.git.locate`).
+        from lrd.core import git as lrd_git
+
+        lrd_git.trust(work / ".git")
         experiments = load_experiments(data)
         from lrd.capabilities.evolution import Experiment
 

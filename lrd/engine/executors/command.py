@@ -166,7 +166,7 @@ class CommandExecutor(Executor):
                 if answer_file:
                     argv += [str(self.output.get("arg")), str(answer_file)]
 
-                env = {**os.environ}
+                env = {**os.environ, **self.task_env}
                 for key, template in self.env.items():
                     rendered = self._substitute(str(template), values)
                     if rendered is not None:
@@ -175,6 +175,7 @@ class CommandExecutor(Executor):
                 stdout, stderr, returncode, timed_out = await run_subprocess(
                     self.wrap(argv), cwd=work_dir, env=env, timeout=kwargs.get("timeout")
                 )
+                self.settle(work_dir)
                 if timed_out:
                     return ExecutorResult(
                         task_id=task_id,

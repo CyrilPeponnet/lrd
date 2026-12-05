@@ -56,9 +56,13 @@ def load_prompt(_template: str, _data_path: str | Path | None = None, **kwargs: 
         content = files("lrd.templates.prompts").joinpath(f"{_template}.md").read_text()
 
     if kwargs:
-        from jinja2 import Template
+        # Sandboxed: an override comes from the instance or an experiment's
+        # branch, which a run wrote, and the daemon renders it in its own
+        # process. A plain Template reaches Python through any attribute
+        # (`{{ x.__class__.__mro__ }}`); the sandbox refuses those.
+        from jinja2.sandbox import SandboxedEnvironment
 
-        template = Template(content)
+        template = SandboxedEnvironment().from_string(content)
         # jinja2 ships no type information, so `render` is Any. It returns a
         # string; str() records that rather than leaking Any to every caller.
         return str(template.render(**kwargs))

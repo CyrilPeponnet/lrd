@@ -229,6 +229,7 @@ def close_trial(data_path: str | Path, verdict: str, reason: str) -> Result[str]
         return Result.fail("no memory trial is running")
     merged = False
     if verdict == "merge":
+        memory.commit_pending(data_path)  # a merge over uncommitted files refuses
         msg = memory.format_memory_commit(
             "dream", f"trial passed: {reason}"[:50], trigger=trial.name, evidence=reason
         )
@@ -441,6 +442,7 @@ def merge_memory_job(
     forget_after: int = FORGET_AFTER,
     trial_pairs: int = 0,
     gate_values: list[str] | None = None,
+    report: str = "",
 ) -> Result[Admission]:
     """Admit a finished dream, then try it or merge its branch back into main.
 
@@ -449,21 +451,35 @@ def merge_memory_job(
     With `trial_pairs`, an admitted dream is put under trial instead
     (`Admission.trial` is set) and merges only on `decide_trial`'s verdict.
     Otherwise the merge is --no-ff, retried once from re-read main.
+
+    A dream edits and never commits: no `.git` is writable to a confined
+    run. The daemon commits its worktree here, with `report` (the dream's
+    final answer: its evidence rows and counts) as the message body.
     """
     data_path = Path(data_path)
     base = memory.root(data_path)
+    # The dream wrote this worktree. Git here is pinned to the memory
+    # repository's own record of it (`core.git.locate`), so a `.git` link it
+    # rewrote makes every command refuse rather than follow it; and the
+    # worktree must still be on the dream's branch, not moved onto another.
+    if git.get_current_branch(cwd=job.worktree) != job.branch:
+        git.worktree_remove(job.worktree, cwd=base, force=True)
+        return Result.fail(f"dream refused: its worktree is no longer on {job.branch}")
+    # What confined runs asked memory to record since the last snapshot,
+    # recorded and committed first: a merge refuses to overwrite uncommitted
+    # files, and the dream would be lost to it.
+    memory.commit_pending(data_path)
     # Admission reads the worktree's files, so what it admits is what is on
-    # disk — committed or not. A dream that wrote its lessons and forgot to
-    # commit was admitted ("+11 entries"), found 0 commits ahead, skipped its
-    # trial, "merged" nothing, and had its worktree removed: the dream was
-    # lost and the log said it merged. Commit what was admitted.
+    # disk. A dream that wrote its lessons and nothing committed them was
+    # admitted ("+11 entries"), found 0 commits ahead, skipped its trial,
+    # "merged" nothing, and had its worktree removed: the dream was lost and
+    # the log said it merged. Commit what was admitted.
     if git._run_git("status", "--porcelain", cwd=job.worktree, check=False).stdout.strip():
-        git.commit(
-            memory.format_memory_commit(
-                "dream", "left uncommitted; committed by the daemon", trigger=trigger
-            ),
-            cwd=job.worktree,
-        )
+        message = memory.format_memory_commit("dream", _headline(report), trigger=trigger)
+        if report.strip():
+            # The head: the evidence rows come first in the answer.
+            message += "\n\n" + report.strip()[:4000]
+        git.commit(message, cwd=job.worktree)
     admission = admit(data_path, job, forget_after, gate_values, trial=bool(trial_pairs))
     runlog.append(
         data_path,
@@ -505,6 +521,15 @@ def merge_memory_job(
 
     git.worktree_remove(job.worktree, cwd=base, force=True)
     return Result.fail(f"merge conflicted twice; branch {job.branch} left for next run")
+
+
+def _headline(report: str) -> str:
+    """The dream's own `dream: <summary>` line, if it wrote one."""
+    for line in report.splitlines():
+        line = line.strip().strip("`")
+        if line.startswith("dream:"):
+            return line.removeprefix("dream:").strip()[:50] or "memory edited"
+    return "memory edited"
 
 
 def last_dream(data_path: str | Path) -> str:

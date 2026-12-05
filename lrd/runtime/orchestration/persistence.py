@@ -2,7 +2,9 @@
 
 A mixin of `AgentDaemon`. The board, trust, people and run log live on the
 `state` branch (`core/staterepo.py`); their writers never commit, so the
-daemon snapshots on a cadence and once more on shutdown. With
+daemon snapshots on a cadence and once more on shutdown. Memory a confined
+run wrote is committed on the same cadence: no `.git` is writable inside the
+sandbox. With
 `instance_remote` set, every instance branch is pushed there on a debounce
 (`core/instance_remote.py`), and once more on shutdown.
 """
@@ -32,6 +34,15 @@ class PersistenceMixin:
         result = await asyncio.to_thread(staterepo.snapshot, self.data_path)
         if not result.success:
             raise RuntimeError(result.error)
+        # What confined runs asked memory to record: memory is not writable in
+        # the sandbox, so `lrd memory add` there leaves a request in the spool,
+        # recorded here with `add_entry`'s checks (`memory.commit_pending`).
+        from lrd.capabilities.memory import commit_pending
+
+        async with self._memory_lock:
+            committed = await asyncio.to_thread(commit_pending, self.data_path)
+        if not committed.success:
+            self._degraded("commit memory", RuntimeError(committed.error))
 
     def _push_target(self: AgentDaemon) -> tuple[Path, str] | None:
         """(instance repo, remote URL), or None when there is nowhere to push."""

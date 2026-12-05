@@ -1,10 +1,14 @@
 """The `daemon.sandbox` section, rendered into a wrapper."""
 
 import json
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
-from lrd.engine.sandbox import build_settings, wrapper_argv
+import pytest
+
+from lrd.engine.sandbox import adopt, build_settings, task_branch, task_env, wrapper_argv
 
 
 def _mapping(**over: Any) -> dict[str, Any]:
@@ -84,61 +88,318 @@ class TestSettings:
         assert str(tmp_path) in out["filesystem"]["allowWrite"]
 
     def test_nothing_else_is_touched(self, tmp_path: Path) -> None:
-        """allowWrite gains LRD's paths and denyWrite the two files that say who
-        may do what (trust, people) plus the state repo's history; every other
-        list is the operator's."""
+        """allowWrite gains LRD's paths and denyWrite what LRD must keep out of
+        reach; every other list is the operator's, and their entries come first."""
         out = build_settings(
             {"filesystem": {"denyRead": ["~/.ssh"], "denyWrite": [".env"]}}, tmp_path
         )
 
         assert out["filesystem"]["denyRead"] == ["~/.ssh"]
-        assert out["filesystem"]["denyWrite"] == [
-            ".env",
-            str(tmp_path / ".bbs" / "trust.json"),
-            str(tmp_path / ".bbs" / "people.json"),
-            str(tmp_path / ".bbs" / ".git"),
+        denied = out["filesystem"]["denyWrite"]
+        assert denied[0] == ".env"
+        assert str(tmp_path / ".bbs" / "trust.json") in denied
+        assert str(tmp_path / ".bbs" / "people.json") in denied
+
+    def test_a_task_cannot_widen_its_own_sandbox(self, tmp_path: Path) -> None:
+        """Catches: a task rewriting the settings the next task is confined by."""
+        argv = wrapper_argv({"enabled": True, "settings": {}}, tmp_path, name="t-1")
+        settings = Path(argv[argv.index("--settings") + 1])
+
+        assert settings.parent == tmp_path / "workspace" / "sandbox"
+        assert str(settings.parent) in build_settings({}, tmp_path)["filesystem"]["denyWrite"]
+
+
+def _instance(tmp_path: Path) -> tuple[Path, Path]:
+    """A real instance repo: main at the root, memory and state worktrees."""
+    import subprocess
+
+    from lrd.capabilities.memory import ensure_repo
+    from lrd.core import staterepo
+
+    home = tmp_path / "a-01"
+    home.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=home, check=True)
+    data = home / "data"
+    data.mkdir()
+    (data / ".gitignore").write_text("/memory/\n/workspace/\n/.bbs/\n")
+    subprocess.run(
+        ["git", "-c", "user.email=a@b", "-c", "user.name=a", "add", "-A"], cwd=home, check=True
+    )
+    subprocess.run(
+        ["git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "genesis"],
+        cwd=home,
+        check=True,
+    )
+    ensure_repo(data)
+    staterepo.ensure(data)
+    (data / "agent.md").write_text("# a-01\n")
+    return home, data
+
+
+def _resolved(paths: list[str]) -> list[str]:
+    return [str(Path(p).resolve()) for p in paths]
+
+
+def _target(tmp_path: Path, data: Path, branch: str = "lrd/t-1") -> tuple[Path, Path]:
+    """A target repository and a task's worktree of it on `branch`."""
+    import subprocess
+
+    from lrd.core import git
+
+    target = tmp_path / "target"
+    target.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=target, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "user.name=a",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "genesis",
+        ],
+        cwd=target,
+        check=True,
+    )
+    from lrd.core.instance_repo import trust_instance
+
+    trust_instance(data, target)
+    work = data / "workspace" / "tasks" / "t-1"
+    work.parent.mkdir(parents=True, exist_ok=True)
+    assert git.worktree_add(work, branch, cwd=target, new_branch=True)
+    return target, work
+
+
+class TestWhatATaskMayWrite:
+    """A confined task writes files, and in git only its own branch: the
+    daemon runs git unconfined in every repository here, loads the policy,
+    and decides merges from the registries and the run log."""
+
+    def test_an_ordinary_task_reaches_no_git_and_nothing_the_daemon_trusts(
+        self, tmp_path: Path
+    ) -> None:
+        home, data = _instance(tmp_path)
+
+        fs = build_settings({}, data, work_dir=data / "workspace" / "tasks" / "t-1")["filesystem"]
+
+        assert not any(".git" in p for p in fs["allowWrite"])
+        denied = _resolved(fs["denyWrite"])
+        for path in (
+            data / "memory" / ".git",
+            data / ".bbs" / ".git",
+            data / ".bbs" / "trust.json",
+            data / ".bbs" / "people.json",
+            data / ".bbs" / "evolution",
+            data / ".bbs" / "dreams",
+            data / ".bbs" / "runlog",
+            data / "agent.md",
+            data / "memory",
+            data / "skills",
+            data / "tools",
+            data / "prompts",
+            data / "policies",
+            data / "private" / "keys",
+            data / "workspace" / "evolution",
+            data / "workspace" / "memory-jobs",
+            data / "workspace" / "fleet",
+            data / "workspace" / "sandbox",
+        ):
+            assert str(path.resolve()) in denied, path
+
+    def test_every_denied_path_exists(self, tmp_path: Path) -> None:
+        """Catches: srt on Linux standing an empty file up on the host for a
+        denied path that does not exist, for as long as each run lasts."""
+        _, data = _instance(tmp_path)
+
+        denied = build_settings({}, data)["filesystem"]["denyWrite"]
+
+        assert all(Path(p).exists() for p in denied), [p for p in denied if not Path(p).exists()]
+
+    def test_a_task_commits_its_own_branch_and_nothing_else(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("TMPDIR", raising=False)  # tmp_path is in it
+        _, data = _instance(tmp_path)
+        target, work = _target(tmp_path, data)
+        common = (target / ".git").resolve()
+
+        fs = build_settings({}, data, work_dir=work)["filesystem"]
+
+        allowed = _resolved(fs["allowWrite"])
+        assert str(common / "refs" / "heads" / "lrd" / "t-1") in allowed
+        assert str(common / "worktrees" / "t-1") in allowed
+        assert str((data / "workspace" / "objects" / "t-1").resolve()) in allowed
+        assert str(common) not in allowed
+        assert str(common / "objects") not in allowed
+        denied = _resolved(fs["denyWrite"])
+        for name in (
+            "objects",
+            "config",
+            "HEAD",
+            "worktrees/t-1/gitdir",
+            "worktrees/t-1/commondir",
+        ):
+            assert str(common / name) in denied, name
+
+    def test_a_repository_inside_a_writable_root_is_denied_whole(self, tmp_path: Path) -> None:
+        """Catches: a task under `/tmp` creating branches and files no deny
+        could name in advance (`refs/heads/evil`, a `commondir`)."""
+        _, data = _instance(tmp_path)
+        target, work = _target(tmp_path, data)
+        common = (target / ".git").resolve()
+
+        fs = build_settings({}, data, extra_writable=[str(tmp_path)], work_dir=work)["filesystem"]
+
+        assert not any(p.startswith(str(common)) for p in _resolved(fs["allowWrite"])[1:])
+        assert str(common) in _resolved(fs["denyWrite"])
+
+    def test_what_an_executor_config_dir_runs_is_denied(self, tmp_path: Path) -> None:
+        """Catches: a task adding a hook to `~/.claude/settings.json`, which
+        the operator's own unconfined sessions then run."""
+        _, data = _instance(tmp_path)
+        config = tmp_path / "claude-config"
+        config.mkdir()
+
+        fs = build_settings({}, data, config_dirs=[str(config)])["filesystem"]
+
+        assert str(config) in fs["allowWrite"]
+        for name in ("settings.json", "CLAUDE.md", "commands", "hooks", "skills", "agents"):
+            assert str(config / name) in fs["denyWrite"], name
+            assert (config / name).exists(), name
+        assert (config / "settings.json").read_text().strip() == "{}"
+
+    def test_the_branch_comes_from_the_layout_never_from_head(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("TMPDIR", raising=False)  # tmp_path is in it
+        """Catches: a task checking out `main` in its worktree and being
+        granted `main`, because the grant was read from its `HEAD`."""
+        _, data = _instance(tmp_path)
+        target, work = _target(tmp_path, data, branch="feature")
+        heads = (target / ".git" / "refs" / "heads").resolve()
+
+        allowed = _resolved(build_settings({}, data, work_dir=work)["filesystem"]["allowWrite"])
+
+        assert str(heads / "lrd" / "t-1") in allowed
+        assert not any(p.startswith(str(heads / "feature")) for p in allowed)
+
+    def test_a_worktree_outside_the_task_layout_gets_nothing(self, tmp_path: Path) -> None:
+        _, data = _instance(tmp_path)
+        _, work = _target(tmp_path, data)
+        elsewhere = data / "workspace" / "scratch" / "t-1"
+
+        assert task_branch(data, work) == "lrd/t-1"
+        assert task_branch(data, elsewhere) == ""
+        assert task_branch(data, data / "workspace" / "tasks" / "t-1" / "sub") == ""
+        assert task_branch(data, data / "workspace" / "evolution" / "worktrees" / "x") == (
+            "evolve/x"
+        )
+
+    def test_a_worktree_whose_link_was_rewritten_gets_nothing(self, tmp_path: Path) -> None:
+        _, data = _instance(tmp_path)
+        _, work = _target(tmp_path, data)
+        (work / ".git").write_text(f"gitdir: {tmp_path / 'elsewhere'}\n")
+
+        assert not any(
+            ".git" in p for p in build_settings({}, data, work_dir=work)["filesystem"]["allowWrite"]
+        )
+
+    def test_only_the_dream_enters_the_dream_area_and_never_the_trial(self, tmp_path: Path) -> None:
+        _, data = _instance(tmp_path)
+        jobs = data / "workspace" / "memory-jobs"
+
+        denied = build_settings({}, data, work_dir=jobs / "dream")["filesystem"]["denyWrite"]
+
+        assert str(jobs) not in denied
+        assert str(jobs / "trial") in denied
+        assert str(data / "workspace" / "evolution") in denied
+
+    def test_only_the_proposer_enters_the_experiments(self, tmp_path: Path) -> None:
+        _, data = _instance(tmp_path)
+        area = data / "workspace" / "evolution"
+
+        denied = build_settings({}, data, work_dir=area / "worktrees" / "x")["filesystem"][
+            "denyWrite"
         ]
 
-    def test_git_config_and_hooks_stay_out_of_reach(self, tmp_path: Path) -> None:
-        """Catches: a confined task redirecting the instance push through
-        `.git/config`, or running code unconfined through a hook."""
+        assert str(area) not in denied
+        assert str(data / "workspace" / "memory-jobs") in denied
+
+    @pytest.mark.skipif(not shutil.which("srt"), reason="needs srt")
+    @pytest.mark.parametrize("inside_a_writable_root", [False, True])
+    def test_under_srt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside_a_writable_root: bool
+    ) -> None:
+        """The real wrapper, end to end. Catches: a deny srt does not apply, or a
+        grant too narrow for `git commit` to work.
+
+        Twice: with `$TMPDIR` (where `tmp_path` is) not writable, so the task
+        commits through its grants alone; and writable, so everything else
+        is held by the denies alone.
+        """
         import subprocess
 
-        from lrd.capabilities.memory import ensure_repo
-        from lrd.core import staterepo
+        if not inside_a_writable_root:
+            monkeypatch.delenv("TMPDIR", raising=False)
+        home, data = _instance(tmp_path)
+        target, work = _target(tmp_path, data)
+        subprocess.run(["git", "branch", "lrd/other", "main"], cwd=target, check=True)
+        base = {
+            "network": {"allowedDomains": [], "deniedDomains": []},
+            "filesystem": {"denyRead": []},
+        }
+        git = "git -c commit.gpgsign=false -c user.email=a@b -c user.name=a"
 
-        home = tmp_path / "a-01"
-        home.mkdir()
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=home, check=True)
-        data = home / "data"
-        data.mkdir()
-        (data / ".gitignore").write_text("/memory/\n/workspace/\n/.bbs/\n")
-        subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.email=a@b",
-                "-c",
-                "user.name=a",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "genesis",
-            ],
-            cwd=home,
-            check=True,
+        def confined(script: str, cwd: Path, work_dir: Path | None) -> int:
+            argv = wrapper_argv(
+                {"enabled": True, "settings": base}, data, work_dir=work_dir, name="probe"
+            )
+            env = {**os.environ, **task_env(data, work_dir)} if work_dir else None
+            return subprocess.run(
+                [*argv, "bash", "-c", script], cwd=cwd, env=env, capture_output=True, timeout=60
+            ).returncode
+
+        def tip(branch: str) -> str:
+            return subprocess.run(
+                ["git", "rev-parse", branch], cwd=target, capture_output=True, text=True
+            ).stdout.strip()
+
+        memory = data / "memory"
+        assert confined("echo '- a lesson' >> MEMORY.md", memory, None) != 0
+        assert confined(f"echo x > {data}/skills/x.md", memory, None) != 0
+        assert confined("echo 'gitdir: /tmp/x' > .git", memory, None) != 0
+        assert confined(f"echo x > {data}/policies/policy.py", memory, None) != 0
+        assert confined(f"echo '{{}}' > {data}/workspace/sandbox/probe.json", memory, None) != 0
+
+        main, other, before = tip("main"), tip("lrd/other"), tip("lrd/t-1")
+        committed = confined(f"echo x > f && {git} add f && {git} commit -qm f", work, work)
+        if inside_a_writable_root:
+            # Denied whole (`git_grants`): its work is not committed.
+            assert committed != 0
+            assert confined(f"{git} branch evil", work, work) != 0
+            assert confined(f"echo x > {target}/.git/commondir", work, work) != 0
+            assert (tip("main"), tip("lrd/other"), tip("lrd/t-1")) == (main, other, before)
+            return
+        assert committed == 0
+        assert adopt(data, work) == ""
+        assert confined(f"{git} branch -f main HEAD", work, work) != 0
+        assert confined(f"{git} branch -f lrd/other HEAD", work, work) != 0
+        assert confined(f"{git} update-ref refs/heads/lrd/other HEAD", work, work) != 0
+        assert confined(f"{git} config core.fsmonitor 'touch /tmp/x'", work, work) != 0
+        assert confined(f"echo x > {target}/.git/objects/x", work, work) != 0
+        gitdir = target / ".git" / "worktrees" / "t-1"
+        assert confined(f"echo /tmp > {gitdir}/commondir", work, work) != 0
+        assert (tip("main"), tip("lrd/other")) == (main, other)
+        assert (
+            "f"
+            in subprocess.run(
+                ["git", "log", "--format=%s", "lrd/t-1"], cwd=target, capture_output=True, text=True
+            ).stdout.split()
         )
-        ensure_repo(data)
-        staterepo.ensure(data)
-
-        fs = build_settings({}, data)["filesystem"]
-
-        assert str(home / ".git") in fs["allowWrite"]  # memory commits still work
-        for denied in ("config", "hooks", "info", "worktrees/-bbs"):
-            assert str((home / ".git" / denied).resolve()) in [
-                str(Path(p).resolve()) for p in fs["denyWrite"]
-            ], denied
 
 
 class TestBannerLine:
@@ -174,71 +435,6 @@ class TestBannerLine:
     def test_absence_is_stated_plainly(self) -> None:
         assert "unconfined" in self._line({})
         assert "unconfined" in self._line({"enabled": False})
-
-
-class TestAConfinedInstanceCanStillRepairItself:
-    """A repair task's worktree is writable and its commits were not.
-
-    `_writables` gives the data path, the target repo, the executor config
-    dirs and the temps. A repair task's worktree lives under the data path,
-    so the files are writable — but `git commit` inside a worktree writes
-    objects, refs and worktree metadata into the **framework's** `.git`,
-    which is not on that list. A confined repair would reach the end of the
-    work and be unable to record it, and that failure reads exactly like an
-    executor that did nothing.
-
-    Only `.git` is added. The checkout itself stays read-only, which is the
-    reason to confine a self-repairing instance at all: an executor that can
-    edit the framework in place does so instead of reporting it — measured —
-    and then triage examines a working command and correctly finds nothing.
-    """
-
-    def _daemon(self, tmp_path, **cfg):
-        from lrd.federation.bbs import BBS
-        from lrd.identity.agent import create_agent, save_agent
-        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
-
-        instance = tmp_path / "inst"
-        data = instance / "data"
-        (instance / "lrd").mkdir(parents=True)
-        data.mkdir(parents=True)
-        save_agent(create_agent(name="a-01", data_path=data), data / "agent.md")
-        BBS(data, "a-01", "SHA256:x")
-        return AgentDaemon(data, DaemonConfig(framework_repo=str(instance), **cfg)), instance
-
-    def test_the_framework_git_dir_is_writable_for_a_repair(self, tmp_path) -> None:
-        daemon, instance = self._daemon(tmp_path, enable_self_repair=True)
-        assert str(instance / ".git") in daemon._executor_writables(for_repair=True)
-        # And for nothing else — `git commit` needs only `.git`, so an
-        # ordinary task with it can write the framework's history while its
-        # files stay read-only.
-        assert str(instance / ".git") not in daemon._executor_writables()
-
-    def test_but_the_checkout_itself_is_not(self, tmp_path) -> None:
-        daemon, instance = self._daemon(tmp_path, enable_self_repair=True)
-        writables = daemon._executor_writables()
-        assert str(instance) not in writables
-        assert str(instance / "lrd") not in writables
-
-    def test_an_instance_that_does_not_repair_itself_gets_nothing_extra(self, tmp_path) -> None:
-        daemon, instance = self._daemon(tmp_path, enable_self_repair=False)
-        assert str(instance / ".git") not in daemon._executor_writables(for_repair=True)
-
-    def test_the_settings_carry_it_through(self, tmp_path) -> None:
-        from lrd.engine.sandbox import build_settings
-
-        daemon, instance = self._daemon(tmp_path, enable_self_repair=True)
-        rendered = build_settings(
-            {"network": {"allowedDomains": ["api.anthropic.com"]}},
-            daemon.data_path,
-            daemon._executor_writables(for_repair=True),
-        )
-        allow = rendered["filesystem"]["allowWrite"]
-        assert str(instance / ".git") in allow
-        assert str(daemon.data_path) in allow
-        assert str(instance) not in allow
-        # And what the operator wrote is untouched.
-        assert rendered["network"]["allowedDomains"] == ["api.anthropic.com"]
 
 
 class TestTheWrapperIsAskedBeforeAnyWorkIs:
@@ -290,11 +486,10 @@ class TestTheWrapperIsAskedBeforeAnyWorkIs:
         from lrd.runtime.daemon import AgentDaemon, DaemonConfig
 
         daemon = AgentDaemon("data", DaemonConfig(sandbox={"enabled": True, "settings": {}}))
-        for argv in (
-            daemon._pool.sandbox,
-            daemon._pool.sandbox_repair,
-            daemon._pool.sandbox_evolution,
-        ):
+        from lrd.federation.queue import Task
+
+        task = Task(task_id="t-1", submitter_id="a", submitter_fingerprint="f", goal="g")
+        for argv in (daemon._pool.sandbox, daemon._sandbox_for(task, tmp_path / "w") or []):
             settings = argv[argv.index("--settings") + 1]
             assert Path(settings).is_absolute() and Path(settings).exists()
 
@@ -306,101 +501,6 @@ class TestTheWrapperIsAskedBeforeAnyWorkIs:
         """Not paraphrased: its complaint is better than one invented here."""
         daemon = self._daemon(tmp_path, ["sh", "-c", "echo THE-RUNTIMES-REASON >&2; exit 1", "--"])
         assert "THE-RUNTIMES-REASON" in daemon._sandbox_refuses()
-
-
-class TestOnlyARepairMayWriteTheFrameworksGit:
-    """Files protected, history not — until the wrapper split in two.
-
-    Under one wrapper the sandbox did its job on the working tree: every edit
-    to the framework's files was refused, and the executor tried `chmod +w`
-    and `xattr -l` before giving up. It then committed to the framework's
-    `main` anyway, because `git commit` reads the index and writes `.git` and
-    never touches the working tree at all. The committed file did not exist
-    on disk.
-
-    `.git` has to be writable for a repair task — that is how its worktree
-    commits its branch — and for nothing else.
-    """
-
-    def _daemon(self, tmp_path, **cfg):
-        from lrd.federation.bbs import BBS
-        from lrd.identity.agent import create_agent, save_agent
-        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
-
-        instance = tmp_path / "inst"
-        data = instance / "data"
-        (instance / "lrd").mkdir(parents=True)
-        data.mkdir(parents=True)
-        save_agent(create_agent(name="a-01", data_path=data), data / "agent.md")
-        BBS(data, "a-01", "SHA256:x")
-        base = {
-            "framework_repo": str(instance),
-            "enable_self_repair": True,
-            "sandbox": {"enabled": True, "command": "env", "settings": {}},
-        }
-        return AgentDaemon(data, DaemonConfig(**{**base, **cfg})), instance
-
-    def _task(self, source: str):
-        from lrd.federation.queue import Task
-
-        return Task(
-            task_id="t-1", submitter_id="a", submitter_fingerprint="f", goal="g", source=source
-        )
-
-    def test_an_ordinary_task_cannot_write_it(self, tmp_path) -> None:
-        daemon, instance = self._daemon(tmp_path)
-        assert str(instance / ".git") not in daemon._executor_writables()
-
-    def test_a_repair_task_can(self, tmp_path) -> None:
-        daemon, instance = self._daemon(tmp_path)
-        assert str(instance / ".git") in daemon._executor_writables(for_repair=True)
-
-    def test_an_evolution_proposal_can_write_the_instance_git(self, tmp_path) -> None:
-        """A confined proposer found the defect, edited the tool and hit EPERM
-        on `git commit`: its worktree's metadata lives in the instance's
-        `.git`. Ordinary work still must not reach it — a commit to the
-        instance's main changes the harness with no gate."""
-        import subprocess
-
-        daemon, instance = self._daemon(tmp_path, enable_evolution=True)
-        subprocess.run(["git", "init", "-q", str(instance)], check=True)
-        git_dir = str((instance / ".git").resolve())
-        resolved = lambda paths: [str(Path(p).resolve()) for p in paths]  # noqa: E731
-        assert git_dir in resolved(daemon._executor_writables(for_evolution=True))
-        assert git_dir not in resolved(daemon._executor_writables())
-
-    def test_an_evolution_proposal_gets_its_wrapper(self, tmp_path) -> None:
-        daemon, _ = self._daemon(tmp_path, enable_evolution=True)
-        assert daemon._pool.sandbox_evolution
-        assert daemon._sandbox_for(self._task("evolution:exp-1")) == daemon._pool.sandbox_evolution
-
-    def test_the_two_wrappers_are_different(self, tmp_path) -> None:
-        daemon, _ = self._daemon(tmp_path)
-        assert daemon._pool.sandbox
-        assert daemon._pool.sandbox_repair
-        assert daemon._pool.sandbox != daemon._pool.sandbox_repair
-
-    def test_the_task_picks_the_wrapper(self, tmp_path) -> None:
-        daemon, _ = self._daemon(tmp_path)
-        assert daemon._sandbox_for(self._task("agent")) is None
-        assert daemon._sandbox_for(self._task("repair:self")) == daemon._pool.sandbox_repair
-
-    def test_an_unconfined_instance_is_unchanged(self, tmp_path) -> None:
-        daemon, _ = self._daemon(tmp_path, sandbox={})
-        assert daemon._sandbox_for(self._task("repair:self")) is None
-        assert daemon._sandbox_for(self._task("agent")) is None
-
-    def test_two_confinements_are_two_executors_not_one_mutated(self, tmp_path) -> None:
-        """Instances are shared and tasks run concurrently — setting
-        `executor.sandbox` per call would hand one task's confinement to
-        whichever task was running beside it."""
-        daemon, _ = self._daemon(tmp_path)
-        ordinary = daemon._pool.get(None, sandbox=None)
-        repair = daemon._pool.get(None, sandbox=daemon._pool.sandbox_repair)
-
-        assert ordinary is not repair
-        assert ordinary.sandbox == daemon._pool.sandbox
-        assert repair.sandbox == daemon._pool.sandbox_repair
 
 
 class TestAConfinedExecutorSignsWithItsOwnKey:
@@ -538,3 +638,45 @@ class TestTheKeyActuallyReachesTheExecutor:
         data.mkdir(parents=True)
         daemon = AgentDaemon(data, DaemonConfig())
         assert "GIT_CONFIG_COUNT" not in daemon._pool.get(None).subprocess_env()
+
+
+class TestEachTaskIsConfinedForItself:
+    def _daemon(self, tmp_path: Path, sandbox: Any):
+        from lrd.federation.bbs import BBS
+        from lrd.identity.agent import create_agent, save_agent
+        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
+
+        data = tmp_path / "data"
+        data.mkdir(parents=True)
+        save_agent(create_agent(name="a-01", data_path=data), data / "agent.md")
+        BBS(data, "a-01", "SHA256:x")
+        return AgentDaemon(data, DaemonConfig(sandbox=sandbox))
+
+    def _task(self):
+        from lrd.federation.queue import Task
+
+        return Task(task_id="t-1", submitter_id="a", submitter_fingerprint="f", goal="g")
+
+    def test_two_arms_of_one_task_get_two_settings(self, tmp_path: Path) -> None:
+        daemon = self._daemon(tmp_path, {"enabled": True, "command": "env", "settings": {}})
+        one = daemon._sandbox_for(self._task(), tmp_path / "base")
+        two = daemon._sandbox_for(self._task(), tmp_path / "arm")
+
+        assert one and two and one != two
+
+    def test_an_unconfined_instance_is_unchanged(self, tmp_path: Path) -> None:
+        daemon = self._daemon(tmp_path, {})
+        assert daemon._sandbox_for(self._task(), tmp_path) is None
+
+    def test_a_task_s_executor_is_its_own_and_never_cached(self, tmp_path: Path) -> None:
+        """Instances are shared and tasks run concurrently: setting
+        `executor.sandbox` on a cached one would hand one task's confinement
+        to whichever ran beside it."""
+        daemon = self._daemon(tmp_path, {"enabled": True, "command": "env", "settings": {}})
+        argv = daemon._sandbox_for(self._task(), tmp_path / "w")
+        ordinary = daemon._pool.get(None)
+        task = daemon._pool.get(None, sandbox=argv)
+
+        assert task is not ordinary and task.sandbox == argv
+        assert ordinary.sandbox == daemon._pool.sandbox
+        assert daemon._pool.get(None, sandbox=argv) is not task

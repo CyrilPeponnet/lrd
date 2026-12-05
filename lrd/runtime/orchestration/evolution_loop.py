@@ -261,16 +261,25 @@ class EvolutionLoopMixin:
         a harness the executor would not load takes traffic and measures
         nothing. Otherwise the commit subject becomes the hypothesis. Caller
         holds the harness lock.
+
+        The proposer wrote its worktree. Git there is pinned to the instance
+        repository's record of it (`core.git.locate`), and a worktree no
+        longer on its own branch is retired: the experiment is that branch.
         """
-        gate = result.metadata.get("gate") or {}
-        if gate.get("passed") is not False:
-            self._adopt_hypothesis(name)
-            return
         from lrd.capabilities.evolution import kill_experiment, load_experiments
+        from lrd.core import git
         from lrd.core.console import console
 
         exp = load_experiments(self.data_path).get(name)
         if exp is None:
+            return
+        if git.get_current_branch(cwd=Path(exp.worktree)) != exp.branch:
+            kill_experiment(self.data_path, exp, f"its worktree is no longer on {exp.branch}")
+            console.print(f"  [warn]⌁ retired {name}: its worktree left {exp.branch}[/warn]")
+            return
+        gate = result.metadata.get("gate") or {}
+        if gate.get("passed") is not False:
+            self._adopt_hypothesis(name)
             return
         kill_experiment(
             self.data_path, exp, "harness check failed: " + str(gate.get("output") or "")[-300:]

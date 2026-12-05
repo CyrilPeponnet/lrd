@@ -184,7 +184,9 @@ class RepairMixin:
                 console.print(f"    [dim]{fault}[/dim]")
             return False
 
-        shown, output = await asyncio.to_thread(reproduces, command, framework)
+        shown, output = await asyncio.to_thread(
+            reproduces, command, framework, wrapper=self._pool.sandbox
+        )
 
         if not shown:
             # The judge said defect and could not show one. That is the whole

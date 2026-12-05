@@ -1,11 +1,195 @@
 """Git operations wrapper.
 
 Provides a clean interface for common git operations used by LRD.
+
+**Which repository a command runs in is LRD's decision, never the work
+tree's.** The daemon runs git, unconfined, in directories a confined executor
+wrote. Left to itself, git finds its repository through the `.git` it meets
+on the way up, and through a worktree gitdir's `commondir`: a run that
+rewrote either chooses the config the daemon's next command reads, and with
+it `core.fsmonitor`, hooks, filters and remotes, i.e. code run outside the
+sandbox and a push sent anywhere.
+
+So once a process has said which repositories it trusts (`trust`), every
+command is pinned (`locate`): `GIT_DIR` and `GIT_WORK_TREE` come from those
+repositories' own records. A linked worktree is recognised only if exactly
+one gitdir there names it back, its `.git` file names that gitdir, and that
+gitdir's `commondir` names the repository it is in; anything else is
+refused. Every command also runs
+with fsmonitor, hooks, submodule recursion and replace refs off (`SAFE`).
+A process that trusts nothing (a test, `lrd create`) runs git as git does.
 """
 
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
+
+#: Off for every command LRD runs: what a repository's own files could
+#: otherwise make git execute or substitute.
+SAFE = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "diff.ignoreSubmodules=all",
+    "-c",
+    "status.submoduleSummary=false",
+)
+
+#: Commands that make a repository rather than run in one.
+_UNPINNED = frozenset({"init", "clone", "ls-remote", "version"})
+
+#: Variables that say where the repository is.
+_LOCATION = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    }
+)
+
+_TRUSTED: list[str] = []
+
+
+def trust(*commons: str | Path) -> None:
+    """Pin every later command in this process to these git directories."""
+    for common in commons:
+        real = os.path.realpath(str(common))
+        if real not in _TRUSTED:
+            _TRUSTED.append(real)
+
+
+def forget_trust() -> None:
+    """Back to plain git (tests)."""
+    _TRUSTED.clear()
+
+
+def trusted() -> tuple[str, ...]:
+    return tuple(_TRUSTED)
+
+
+@dataclass(frozen=True)
+class Repo:
+    gitdir: Path
+    common: Path
+    worktree: Path | None
+
+
+def _real_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
+
+
+def locate(cwd: str | Path) -> Repo | None:
+    """The trusted repository `cwd` belongs to, or None.
+
+    The trusted repositories' records are read first: a directory one of them
+    records as a worktree is that worktree, whatever is on disk there now, and
+    a missing or rewritten `.git` makes it refused, never a reason to look
+    further up (where the instance's `main` is). Otherwise the first `.git`
+    on the way up decides, and an untrusted one means "not ours".
+    """
+    records = _worktree_records()
+    start = Path(cwd).absolute()
+    for directory in (start, *start.parents):
+        real = os.path.realpath(str(directory))
+        link = directory / ".git"
+        claims = records.get(os.path.realpath(str(link)), [])
+        if claims:
+            return _linked(directory, link, claims)
+        if real in _TRUSTED and _real_dir(directory):
+            if (directory / "commondir").exists():
+                return None
+            return Repo(Path(real), Path(real), None)  # a git dir itself (bare, or inside .git)
+        if link.is_symlink() or link.is_file():
+            return None  # a link no trusted repository records
+        if link.is_dir():
+            common = os.path.realpath(str(link))
+            # A `commondir` in a main git directory moves the repository
+            # somewhere else entirely, and git honours it.
+            if common not in _TRUSTED or (link / "commondir").exists():
+                return None
+            return Repo(Path(common), Path(common), directory)
+    return None
+
+
+def _worktree_records() -> dict[str, list[tuple[Path, Path]]]:
+    """Every linked worktree the trusted repositories record: the real path
+    of the `.git` it should have, to (its gitdir, the repository)."""
+    records: dict[str, list[tuple[Path, Path]]] = {}
+    for trusted_dir in _TRUSTED:
+        worktrees = Path(trusted_dir) / "worktrees"
+        if not _real_dir(worktrees):
+            continue
+        for candidate in worktrees.iterdir():
+            if not _real_dir(candidate):
+                continue
+            try:
+                back = (candidate / "gitdir").read_text().strip()
+            except OSError:
+                continue
+            target = back if Path(back).is_absolute() else str(candidate / back)
+            records.setdefault(os.path.realpath(target), []).append(
+                (candidate, Path(trusted_dir))
+            )
+    return records
+
+
+def _linked(top: Path, link: Path, claims: list[tuple[Path, Path]]) -> Repo | None:
+    if len(claims) != 1 or link.is_symlink() or not link.is_file():
+        return None
+    gitdir, common = claims[0]
+    try:
+        named = link.read_text().strip().removeprefix("gitdir:").strip()
+    except OSError:
+        return None
+    named = named if Path(named).is_absolute() else str(top / named)
+    if os.path.realpath(named) != os.path.realpath(str(gitdir)):
+        return None
+    # Git takes the common directory from this file whatever the
+    # environment says, so it must name the repository it sits in.
+    try:
+        commondir = (gitdir / "commondir").read_text().strip()
+    except OSError:
+        return None
+    commondir = commondir if Path(commondir).is_absolute() else str(gitdir / commondir)
+    if os.path.realpath(commondir) != os.path.realpath(str(common)):
+        return None
+    return Repo(gitdir, common, top)
+
+
+def pinned_env(cwd: str | Path) -> dict[str, str] | None:
+    """The environment that pins git to `cwd`'s trusted repository, or None."""
+    repo = locate(cwd)
+    if repo is None:
+        return None
+    env = {"GIT_DIR": str(repo.gitdir), "GIT_NO_REPLACE_OBJECTS": "1"}
+    if repo.worktree is not None:
+        env["GIT_WORK_TREE"] = str(repo.worktree)
+    return env
+
+
+def _environment(
+    args: tuple[str, ...], cwd: str | Path | None, extra: dict[str, str] | None
+) -> dict[str, str] | str:
+    """The environment for one command, or why it is refused."""
+    # Where the repository is comes from here or from git's own search,
+    # never from whatever this process inherited.
+    base = {k: v for k, v in os.environ.items() if k not in _LOCATION}
+    base.update(extra or {})
+    if not _TRUSTED or cwd is None or (args and args[0] in _UNPINNED):
+        return base
+    pinned = pinned_env(cwd)
+    if pinned is None:
+        return f"refused: {cwd} is not in a repository LRD trusts"
+    return {**base, **pinned}
 
 
 def _run_git(
@@ -15,7 +199,7 @@ def _run_git(
     stdin: str | None = None,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a git command.
+    """Run a git command, pinned and hardened (see the module docstring).
 
     Args:
         *args: Git command arguments.
@@ -30,23 +214,28 @@ def _run_git(
     Raises:
         CalledProcessError: When check is set and git exits non-zero.
     """
+
+    def refused(why: str) -> subprocess.CompletedProcess[str]:
+        if check:
+            raise subprocess.CalledProcessError(128, ["git", *args], "", why)
+        return subprocess.CompletedProcess(["git", *args], 128, "", why)
+
     if cwd is not None and not Path(cwd).is_dir():
         # A missing directory is "not a repo", not a crash: callers point at
         # data paths that may not exist yet (a fresh instance, a wrong
         # --data-path) and every one of them already handles failure.
-        if check:
-            raise subprocess.CalledProcessError(
-                128, ["git", *args], "", f"no such directory: {cwd}"
-            )
-        return subprocess.CompletedProcess(["git", *args], 128, "", f"no such directory: {cwd}")
+        return refused(f"no such directory: {cwd}")
+    environment = _environment(args, cwd, env)
+    if isinstance(environment, str):
+        return refused(environment)
     return subprocess.run(
-        ["git", *args],
+        ["git", *SAFE, *args],
         cwd=cwd,
         capture_output=True,
         text=True,
         check=check,
         input=stdin,
-        env={**os.environ, **env} if env else None,
+        env=environment,
     )
 
 
@@ -70,6 +259,7 @@ def commit(
         args.append("--allow-empty")
 
     _run_git("add", "-A", cwd=cwd)
+    _drop_gitlinks(cwd)
     result = _run_git(*args, cwd=cwd, check=False)
 
     if result.returncode != 0:
@@ -289,6 +479,23 @@ def get_current_branch(cwd: str | Path | None = None) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def _drop_gitlinks(cwd: str | Path | None) -> None:
+    """Unstage every nested repository `add -A` picked up.
+
+    A directory holding a `.git` is staged as a gitlink (a submodule), and
+    git later recurses into it with that repository's own config. Nothing
+    LRD commits is ever a submodule.
+    """
+    staged = _run_git("ls-files", "--stage", "-z", cwd=cwd, check=False)
+    links = [
+        entry.split("\t", 1)[1]
+        for entry in staged.stdout.split("\0")
+        if entry.startswith("160000 ") and "\t" in entry
+    ]
+    if links:
+        _run_git("rm", "--cached", "-f", "-q", "-r", "--", *links, cwd=cwd, check=False)
+
+
 def init(
     cwd: str | Path,
     initial_branch: str = "main",
@@ -314,6 +521,10 @@ def init(
     if bare:
         args.append("--bare")
     _run_git(*args, cwd=cwd)
+    if _TRUSTED:
+        # Made here, by this process: as trusted as the repositories it was
+        # told about.
+        trust(path if bare else path / ".git")
 
     # Configure for LRD
     _run_git("config", "user.email", "lrd@local", cwd=cwd)
@@ -565,12 +776,16 @@ def read_tree(ref: str, cwd: str | Path) -> dict[str, str]:
         return {}
 
     try:
+        environment = _environment(("cat-file",), cwd, None)
+        if isinstance(environment, str):
+            return {}
         batch = subprocess.run(
-            ["git", "cat-file", "--batch"],
+            ["git", *SAFE, "cat-file", "--batch"],
             cwd=str(cwd),
             input="\n".join(oid for oid, _ in order).encode(),
             capture_output=True,
             check=False,
+            env=environment,
         )
     except OSError:
         return {}
@@ -650,3 +865,62 @@ def revert(commit: str, cwd: str | Path, mainline: int = 0) -> tuple[bool, str]:
 def rename_branch(old: str, new: str, cwd: str | Path) -> bool:
     """Move a branch, replacing any branch already at the new name."""
     return _run_git("branch", "-M", old, new, cwd=cwd, check=False).returncode == 0
+
+
+def adopt_objects(work_dir: str | Path, objects: Path, branch: str) -> str:
+    """Take a confined task's objects into its repository, checked.
+
+    The task wrote its objects to a directory of its own. They come in
+    through `pack-objects | index-pack`, and `index-pack` names every
+    object by hashing its content, so a file planted under another object's
+    name lands under its own and replaces nothing. Then the worktree is put
+    back on `branch` (its `HEAD` was the task's to write), and the branch
+    must be whole in the repository. "" when it is, else why not.
+    """
+    import shutil
+
+    if objects.is_dir() and any(objects.iterdir()):
+        private = {"GIT_OBJECT_DIRECTORY": str(objects)}
+        listed = _run_git(
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+            cwd=work_dir,
+            env=private,
+            check=False,
+        )
+        if listed.returncode != 0:
+            return f"could not list the run's objects: {listed.stderr.strip()}"
+        if listed.stdout.strip():
+            pack_env = _environment(("pack-objects",), work_dir, private)
+            store_env = _environment(("index-pack",), work_dir, None)
+            if isinstance(pack_env, str) or isinstance(store_env, str):
+                return "refused: the work directory is not a trusted worktree"
+            packed = subprocess.run(
+                ["git", *SAFE, "pack-objects", "--stdout"],
+                cwd=work_dir,
+                input=listed.stdout.encode(),
+                capture_output=True,
+                env=pack_env,
+                check=False,
+            )
+            if packed.returncode != 0:
+                return f"could not pack the run's objects: {packed.stderr.decode().strip()}"
+            stored = subprocess.run(
+                ["git", *SAFE, "index-pack", "--stdin"],
+                cwd=work_dir,
+                input=packed.stdout,
+                capture_output=True,
+                env=store_env,
+                check=False,
+            )
+            if stored.returncode != 0:
+                return f"could not store the run's objects: {stored.stderr.decode().strip()}"
+        shutil.rmtree(objects, ignore_errors=True)
+    _run_git("symbolic-ref", "HEAD", f"refs/heads/{branch}", cwd=work_dir, check=False)
+    whole = _run_git(
+        "rev-list", "--objects", "--quiet", f"refs/heads/{branch}", cwd=work_dir, check=False
+    )
+    if whole.returncode != 0:
+        return f"{branch} names objects the repository does not have"
+    return ""

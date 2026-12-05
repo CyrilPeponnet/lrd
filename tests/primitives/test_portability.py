@@ -119,6 +119,39 @@ class TestIdentityInTheVault:
         assert not result.success
         assert key.read_text() == working
 
+    def test_a_pub_beside_another_key_does_not_pass_for_it(self, tmp_path: Path) -> None:
+        """Catches: the fingerprint read from the `.pub`, so a matching `.pub`
+        beside a different private key reported a restore that never happened."""
+        from lrd.identity import keyring
+        from lrd.identity.signing import generate_keypair
+
+        data, mnemonic, print_ = self._instance(tmp_path)
+        keyring.backup(data, "a-01", mnemonic)
+        key = keyring.key_path(data, "a-01")
+        pub = key.with_name(key.name + ".pub").read_text()
+        key.unlink()
+        key.with_name(key.name + ".pub").unlink()
+        generate_keypair(key)
+        key.with_name(key.name + ".pub").write_text(pub)  # the right .pub, wrong key
+
+        result = keyring.restore(data, "a-01", print_, mnemonic)
+
+        assert not result.success
+
+    def test_a_corrupt_key_on_disk_is_reported_not_raised(self, tmp_path: Path) -> None:
+        from lrd.identity import keyring
+
+        data, mnemonic, print_ = self._instance(tmp_path)
+        keyring.backup(data, "a-01", mnemonic)
+        key = keyring.key_path(data, "a-01")
+        key.with_name(key.name + ".pub").unlink()
+        key.write_text("not a key\n")
+
+        result = keyring.restore(data, "a-01", print_, mnemonic)
+
+        assert not result.success and "not a key" in (result.error or "")
+        assert key.read_text() == "not a key\n"
+
     def test_wrong_words_open_nothing(self, tmp_path: Path) -> None:
         from lrd.core.vault import generate_mnemonic
         from lrd.identity import keyring

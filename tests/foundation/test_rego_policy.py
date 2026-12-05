@@ -521,3 +521,44 @@ class TestCompeteReachesTheBundle:
         from lrd.runtime.policy import Policy
 
         assert Policy().competitors(context(requested=["fast", "base"])) == ["fast", "base"]
+
+
+class TestAPolicyReachesNothing:
+    """A policy is written by evolution and evaluated by the daemon,
+    unconfined. Catches: a rule reading the daemon's environment
+    (`opa.runtime().env`, its secrets) or sending it out (`http.send`)."""
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "leak := opa.runtime().env",
+            'leak := http.send({"method": "get", "url": "http://localhost:1"})',
+            'leak := net.lookup_ip_addr("example.com")',
+        ],
+    )
+    def test_the_builtins_are_not_there(self, tmp_path: Path, rule: str) -> None:
+        rules = tmp_path / "policies"
+        rules.mkdir()
+        (rules / "x.rego").write_text(f"package lrd.rules\n\n{rule}\n")
+
+        ok, why = verify(rules)
+        value, error = Bundle(rules).query("data.lrd.rules", {})
+
+        assert not ok and "undefined function" in why
+        assert value is None and "undefined function" in error
+
+    def test_the_restriction_lives_where_no_run_writes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Catches: the capabilities file in `$TMPDIR`, which the sandbox
+        makes writable, so a run could put the builtins back."""
+        from lrd.runtime import rego
+
+        monkeypatch.setattr(rego, "_capabilities_file", [])
+        monkeypatch.setenv("LRD_DATA_PATH", str(tmp_path / "data"))
+
+        path = Path(rego.capabilities())
+
+        assert path.parent == tmp_path / "data" / "workspace" / "sandbox"
+        names = {b["name"] for b in json.loads(path.read_text())["builtins"]}
+        assert not names & rego.DENIED_BUILTINS

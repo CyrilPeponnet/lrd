@@ -74,7 +74,7 @@ def restore(
 ) -> Result[Path]:
     """Write the identity key back from the vault, checked against `fingerprint`."""
     from lrd.core.vault import decrypt_vault, derive_age_identity
-    from lrd.identity.signing import fingerprint as fingerprint_of
+    from lrd.identity.signing import fingerprint_of_public_key
 
     if not in_vault(data_path):
         return Result.fail("the vault holds no identity key")
@@ -96,24 +96,36 @@ def restore(
     with os.fdopen(descriptor, "w") as handle:
         handle.write(text if text.endswith("\n") else text + "\n")
     try:
-        public = subprocess.run(
-            ["ssh-keygen", "-y", "-f", str(candidate)], capture_output=True, text=True, check=False
-        )
-        if public.returncode != 0:
-            return Result.fail(f"the vault's identity key is not a key: {public.stderr.strip()}")
-        restored = fingerprint_of(candidate)
+        public = _public_of(candidate)
+        if public is None:
+            return Result.fail("the vault's identity key is not a key")
+        restored = fingerprint_of_public_key(public)
         if fingerprint and restored != fingerprint:
             return Result.fail(
                 "the vault's identity key is not this instance's (fingerprint differs)"
             )
         if key.exists():
-            if fingerprint_of(key) == restored:
+            # The private key's own fingerprint, never its `.pub`'s: a `.pub`
+            # left beside some other key would report a restore that did not
+            # happen.
+            existing = _public_of(key)
+            if existing is not None and fingerprint_of_public_key(existing) == restored:
                 return Result.ok(key)
-            return Result.fail(
-                f"a different key is already at {key}; move it away first if it is wrong"
-            )
+            what = "a different key" if existing is not None else "a file that is not a key"
+            return Result.fail(f"{what} is already at {key}; move it away first if it is wrong")
         candidate.replace(key)
-        key.with_name(key.name + ".pub").write_text(public.stdout)
+        key.with_name(key.name + ".pub").write_text(public)
         return Result.ok(key)
     finally:
         candidate.unlink(missing_ok=True)
+
+
+def _public_of(private: Path) -> str | None:
+    """The public half of a private key file, or None if it is not one."""
+    derived = subprocess.run(
+        ["ssh-keygen", "-y", "-P", "", "-f", str(private)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return derived.stdout if derived.returncode == 0 and derived.stdout.strip() else None

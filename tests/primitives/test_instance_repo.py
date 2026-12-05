@@ -92,6 +92,19 @@ class TestOneRepo:
         assert (base / ".git").is_dir()
         assert "memory" not in _branches(framework)
 
+    @pytest.mark.parametrize("pattern", ["data/*", "/data/**", "data/"])
+    def test_every_way_of_ignoring_the_data_dir_counts(self, tmp_path: Path, pattern: str) -> None:
+        """Catches: `data/*` ignoring what is in the directory and not the
+        directory, so the framework became the instance repo anyway."""
+        framework = tmp_path / "framework"
+        framework.mkdir()
+        _git(framework, "init", "-q", "-b", "main")
+        (framework / ".gitignore").write_text(pattern + "\n")
+        data = framework / "data"
+        data.mkdir()
+
+        assert instance_repo.root(data) is None
+
     def test_without_an_instance_repo_it_stays_standalone(self, tmp_path: Path) -> None:
         base = memory.ensure_repo(tmp_path)
         assert (base / ".git").is_dir()
