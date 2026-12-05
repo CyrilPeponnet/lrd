@@ -39,6 +39,26 @@ def root(data_path: str | Path) -> Path | None:
     return Path(result.stdout.strip())
 
 
+#: Never committed on any branch: what belongs to one host only.
+HOST_ONLY = ("/config.local.yaml",)
+
+
+def exclude_host_files(home: Path) -> None:
+    """Keep host-only files out of every branch (`.git/info/exclude`).
+
+    The exclude file is shared by every worktree, and these patterns are
+    anchored, so they match only at the instance root.
+    """
+    exclude = home / ".git" / "info" / "exclude"
+    if not (home / ".git").is_dir():
+        return
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    text = exclude.read_text() if exclude.exists() else ""
+    missing = [p for p in HOST_ONLY if p not in text.splitlines()]
+    if missing:
+        exclude.write_text(text.rstrip("\n") + ("\n" if text else "") + "\n".join(missing) + "\n")
+
+
 def is_worktree(path: Path) -> bool:
     """A linked worktree has a `.git` *file* naming its gitdir."""
     return (path / ".git").is_file()
@@ -52,7 +72,9 @@ def attach(data_path: str | Path, subdir: str, branch: str, migrate: bool = Fals
     history, so it runs only where one process holds the instance (daemon
     start, `lrd create`), never from an arbitrary CLI call.
     """
-    data_path = Path(data_path)
+    # Absolute: git resolves a relative worktree path against the repository,
+    # not the caller's directory, so `lrd clone x` put memory at x/x/data.
+    data_path = Path(data_path).absolute()
     target = data_path / subdir
     if is_worktree(target):
         if not _linked_here(target):

@@ -258,7 +258,7 @@ that launched the service.
 
 An instance should be able to move to another host without anyone copying files.
 The aim is that **an instance is a git URL plus 24 words**: the URL holds its
-state, and the mnemonic re-derives its keys (`lrd vault`).
+state, and the vault mnemonic unlocks its identity key.
 
 ### What an instance is made of
 
@@ -268,7 +268,7 @@ state, and the mnemonic re-derives its keys (`lrd vault`).
 | Memory                    | `data/memory/`                   | yes, branch `memory`                       |
 | Board, trust, people, log | `data/.bbs/`                     | yes, branch `state`                        |
 | Transcripts               | `data/workspace/transcripts/`    | the working set only, branch `transcripts` |
-| Keys                      | `data/private/keys/`             | no: re-derived from the mnemonic           |
+| Identity key              | `data/private/keys/`             | inside the vault, encrypted, on `main`     |
 | Executor login            | the executor's config dir        | no: each host logs in once                 |
 | Worktrees, locks          | `data/workspace/`, `.bbs/locks/` | no: host-local by definition               |
 | Deliverables              | `lrd/<task-id>` branches         | pushed to the target repo's own remote     |
@@ -334,11 +334,24 @@ the fleet remote, which peers read.
 - **Lease.** One daemon runs an instance. A lease ref on the remote names the
   host and an expiry, renewed by compare-and-swap push. A second host refuses to
   start while the lease is live, unless told `--take-over`.
-- **Clone.** `lrd clone <url>` is a `git clone` plus the two worktrees. It asks
-  for the mnemonic, rebuilds the keys and re-queues what was running. Config is split in two: `config.yaml`
-  travels, `config.local.yaml` (paths, sandbox, executor binaries) does not.
-- **Stop.** `lrd daemon --stop` drains, snapshots, pushes and releases the lease,
-  so the next host starts from exactly where this one stopped.
+- **Identity.** The identity key is a random ed25519 key, so no mnemonic can
+  re-derive it. It is kept in the vault instead (`lrd vault init` does this, and
+  `lrd vault keep-identity` does it for an existing vault). The vault is
+  encrypted to an age key derived from the 24 words and committed on `main`, so
+  it travels with the harness. `lrd push` warns when the key is not in it.
+- **Config.** `config.yaml` travels on `main`. `config.local.yaml` beside it is
+  merged on top and never committed (`.git/info/exclude`): paths, the sandbox,
+  executor binaries, anything that only means something on one host.
+- **Stop.** `lrd daemon --stop` sends the daemon its graceful signal and waits.
+  The daemon lets tasks in flight finish, snapshots `state` and pushes. Then it
+  checks that the remote holds `main`, `memory` and `state` as they are here.
+- **Clone.** `lrd clone <url>` is a `git clone` plus the two worktrees and the
+  transcript snapshot. Given the mnemonic (`LRD_MNEMONIC` or a prompt), it
+  restores the identity key and checks its fingerprint against `agent.md`. It
+  lists the absolute paths in `config.yaml` that do not exist on the new host,
+  to be overridden in `config.local.yaml`. Work that was running is re-queued
+  when the daemon starts. The executor's own login is per host, and the clone
+  says so.
 
 ## What LRD does not build
 

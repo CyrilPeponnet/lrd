@@ -35,6 +35,7 @@ FORCED = ("evolve", "archive")
 #: Where the transcript snapshot lives locally, outside `refs/heads` so it is
 #: never a branch anyone checks out. Pushed as the `transcripts` branch.
 TRANSCRIPTS_REF = "refs/lrd/transcripts"
+TRANSCRIPT_BRANCH = "transcripts"
 
 QUIET = 30.0
 CEILING = 300.0
@@ -113,7 +114,7 @@ def push(home: Path, url: str, transcripts: bool = True) -> Result[str]:
     ]
     refspecs += [f"+refs/heads/{p}/*:refs/heads/{p}/*" for p in FORCED]
     if transcripts and git.resolve_ref(TRANSCRIPTS_REF, home):
-        refspecs.append(f"+{TRANSCRIPTS_REF}:refs/heads/transcripts")
+        refspecs.append(f"+{TRANSCRIPTS_REF}:refs/heads/{TRANSCRIPT_BRANCH}")
     result = git._run_git("push", "--porcelain", "--prune", url, *refspecs, cwd=home, check=False)
     if result.returncode != 0:
         reason = (result.stderr or result.stdout).strip()
@@ -129,3 +130,23 @@ def push(home: Path, url: str, transcripts: bool = True) -> Result[str]:
         if line[:1] in ("*", "+", "-", " ") and "\t" in line
     ]
     return Result.ok(", ".join(updated) or "up to date")
+
+
+def unpushed(home: Path, url: str) -> Result[list[str]]:
+    """The branches of `BRANCHES` whose remote copy differs from this host's."""
+    listed = git._run_git(
+        "ls-remote", url, *(f"refs/heads/{b}" for b in BRANCHES), cwd=home, check=False
+    )
+    if listed.returncode != 0:
+        return Result.fail(listed.stderr.strip() or "remote unreachable")
+    remote = {}
+    for line in listed.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        remote[ref.removeprefix("refs/heads/")] = sha
+    return Result.ok(
+        [
+            b
+            for b in BRANCHES
+            if (local := git.resolve_ref(f"refs/heads/{b}", home)) and remote.get(b) != local
+        ]
+    )

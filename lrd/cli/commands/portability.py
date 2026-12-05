@@ -1,4 +1,4 @@
-"""Moving an instance: `push` (and, to come, `clone`).
+"""Moving an instance: `push` from the old host, `clone` on the new one.
 
 An instance is one repository with `main`, `memory` and `state` branches
 (`core/instance_repo.py`). The daemon pushes it on a debounce when
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from lrd.cli.registry import arg, command
-from lrd.cli.ui import err, ok
+from lrd.cli.ui import err, ok, warn
 
 
 def _daemon_settings(args: argparse.Namespace) -> dict[str, Any]:
@@ -78,4 +78,70 @@ def cmd_push(args: argparse.Namespace) -> int:
         err(f"Push failed: {result.error}")
         return 1
     ok(f"Pushed to {url}: {result.value}")
+    from lrd.identity.keyring import in_vault
+
+    if not in_vault(data_path):
+        warn(
+            "The identity key is not in the vault, so a clone cannot restore it. "
+            "Run `lrd vault keep-identity` (or `lrd vault init` if there is no vault)."
+        )
+    return 0
+
+
+def _optional_mnemonic() -> str | None:
+    """The vault mnemonic from LRD_MNEMONIC or a prompt; None to skip."""
+    import getpass
+    import os
+    import sys
+
+    if mnemonic := os.environ.get("LRD_MNEMONIC", ""):
+        return mnemonic
+    if not sys.stdin.isatty():
+        return None
+    try:
+        return getpass.getpass("Vault mnemonic (Enter to skip the identity key): ").strip() or None
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
+@command(
+    "clone",
+    help="Bring an instance up on this host from its remote",
+    args=[
+        arg("url", help="The instance remote (daemon.instance_remote on the old host)"),
+        arg("path", nargs="?", help="Where to put it (default: the remote's name)"),
+    ],
+)
+def cmd_clone(args: argparse.Namespace) -> int:
+    from lrd.capabilities.portability import clone_instance
+    from lrd.core.vault import validate_mnemonic
+
+    target = Path(args.path or Path(args.url.rstrip("/")).name.removesuffix(".git"))
+    mnemonic = _optional_mnemonic()
+    if mnemonic and not validate_mnemonic(mnemonic):
+        err("Invalid mnemonic.")
+        return 1
+    result = clone_instance(args.url, target, mnemonic)
+    if not result.success or result.value is None:
+        err(f"Clone failed: {result.error}")
+        return 1
+    report = result.value
+    ok(f"Cloned {report.name} into {report.path}")
+    print(f"  branches     {', '.join(report.branches)}")
+    print(
+        f"  board        {report.queued} queued, {report.in_flight} in flight "
+        "(re-queued when the daemon starts)"
+    )
+    print(f"  transcripts  {report.transcripts}")
+    if report.identity:
+        warn(f"Identity key not restored: {report.identity}")
+    else:
+        print("  identity     restored from the vault")
+    if report.host_paths:
+        warn("These paths do not exist here; override them in config.local.yaml:")
+        for line in report.host_paths:
+            print(f"    {line}")
+    print()
+    print("Next: log the executor in on this host (e.g. `claude`), then")
+    print(f"  cd {report.path} && lrd daemon")
     return 0

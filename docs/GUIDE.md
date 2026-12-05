@@ -753,6 +753,25 @@ The daemon then pushes 30 seconds after the last change (at most 5 minutes apart
 shutdown; `lrd push` pushes now. Never use the fleet remote here: peers read it, and
 this carries memory and transcripts.
 
+**Moving an instance to another host:**
+
+```bash
+# once, on the old host: keep the identity key in the vault (vault init does it too)
+lrd vault keep-identity
+
+# on the old host: finish, commit, push, and confirm the remote has it all
+lrd daemon --stop
+
+# on the new host (LRD_MNEMONIC set, or typed at the prompt)
+lrd clone git@github.com:you/my-agent-instance.git my-agent
+cd my-agent && lrd daemon
+```
+
+The clone restores the identity key from the vault and checks its fingerprint. Host-only
+settings (paths, the sandbox, executor binaries) go in `config.local.yaml` next to
+`config.yaml`. It is merged on top and never committed, and the clone lists the paths
+from the old host that need one. The executor logs in once per host.
+
 ### Vault
 
 Secrets encrypted at rest with SOPS + age in `data/private/secrets.sops.yaml`, keyed from a

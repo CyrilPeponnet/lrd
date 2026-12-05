@@ -387,6 +387,12 @@ and on shutdown; `lrd push` by hand). `main`/`memory`/`state` are never
 force-pushed. Don't write a run-log event on a successful push: the run log
 is on `state`, so it would schedule the next push forever.
 
+Moving an instance: `lrd daemon --stop` (graceful drain, snapshot, push, then
+checks the remote), `lrd clone <url>` on the new host. The identity key is
+random, so it travels inside the vault on `main` (`identity/keyring.py`); the
+24 words unlock it. `config.local.yaml` is merged over `config.yaml` by
+`load_config` and kept out of git by `.git/info/exclude`.
+
 ```
 data/
 ├── agent.md         # identity, persona, offers, tools:

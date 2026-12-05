@@ -272,6 +272,11 @@ def _declared_capabilities(config_path: str = "config.yaml") -> list[str]:
             action="store_true",
             help="Disable LLM evaluation after task execution.",
         ),
+        arg(
+            "--stop",
+            action="store_true",
+            help="Stop the running daemon: finish its tasks, commit its state, push it, exit.",
+        ),
     ],
 )
 def cmd_daemon(args: argparse.Namespace) -> int:
@@ -295,6 +300,8 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
     data_path = Path(args.data_path)
     config_path = Path(args.config)
+    if getattr(args, "stop", False):
+        return _stop(data_path, config_path)
 
     # Load config: the daemon section maps onto DaemonConfig generically —
     # every knob in config.yaml reaches the daemon, no per-key plumbing
@@ -375,3 +382,60 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     except Exception as e:
         print(f"Daemon error: {e}")
         return 1
+
+
+def _stop(data_path: Path, config_path: Path) -> int:
+    """Stop the daemon the way a move needs: drained, committed, pushed.
+
+    SIGTERM is the daemon's own graceful path: it stops claiming, lets tasks
+    in flight finish, snapshots `state` and pushes the instance. This waits
+    for the lock to be released, then says whether the remote has it all, so
+    the next host starts from exactly here (docs/DESIGN.md, "Portability").
+    """
+    import contextlib
+    import os
+    import signal
+    import time
+
+    from lrd.core import instance_remote, instance_repo
+    from lrd.core.config import load_config
+    from lrd.core.console import err, info, ok
+    from lrd.core.console import warn as warn_
+    from lrd.core.process import daemon_pid
+
+    pid = daemon_pid(data_path)
+    if pid is None:
+        info(f"No daemon is running against {data_path}.")
+    elif pid == 0:
+        err("A daemon holds the lock, but its pid is not recorded. Stop it by hand.")
+        return 1
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+        info(f"Asked daemon {pid} to stop. Waiting while it finishes its tasks and pushes...")
+        try:
+            while daemon_pid(data_path) is not None:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            warn_("Stopped waiting. The daemon is still shutting down.")
+            return 1
+        ok("Daemon stopped.")
+
+    try:
+        url = str(
+            ((load_config(config_path) or {}).get("daemon") or {}).get("instance_remote") or ""
+        )
+    except Exception:
+        url = ""
+    home = instance_repo.root(data_path)
+    if not url or home is None:
+        return 0
+    behind = instance_remote.unpushed(home, url)
+    if not behind.success:
+        warn_(f"Could not check the remote: {behind.error}")
+        return 1
+    if behind.value:
+        warn_(f"The remote is behind on {', '.join(behind.value)}. Run `lrd push`.")
+        return 1
+    ok(f"The remote has everything: {url}")
+    return 0

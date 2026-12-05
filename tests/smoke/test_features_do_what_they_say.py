@@ -211,6 +211,37 @@ class TestPush:
     def test_push_refuses_without_a_remote(self, lrd) -> None:
         lrd("push", expect=1)
 
+    def test_a_clone_elsewhere_has_the_memory_and_the_board(
+        self, lrd, instance: Path, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Catches: a remote that holds the instance but cannot be brought back up."""
+        import subprocess
+
+        remote = tmp_path / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        lrd("memory", "add", "deploys go through make release")
+        lrd("bbs", "submit", str(instance / "data"), "carry me")
+        lrd("push", "--remote", str(remote))
+
+        monkeypatch.delenv("LRD_MNEMONIC", raising=False)
+        elsewhere = tmp_path / "elsewhere" / "a-01"
+        lrd("clone", str(remote), str(elsewhere))
+
+        data = elsewhere / "data"
+        memory_text = "".join(p.read_text() for p in (data / "memory").rglob("*.md"))
+        assert "deploys go through make release" in memory_text
+        pending = list((data / ".bbs" / "tasks" / "pending").glob("*.json"))
+        assert any(json.loads(p.read_text())["goal"] == "carry me" for p in pending)
+        # Committed into the clone's own repository, not the original's.
+        lrd("memory", "add", "learned after the move", data=data)
+        log = subprocess.run(
+            ["git", "log", "-1", "--format=%s", "memory"],
+            cwd=elsewhere,
+            capture_output=True,
+            text=True,
+        ).stdout
+        assert "learned after the move" in log
+
 
 def _tasks(instance: Path) -> list[dict]:
     """The board, read off disk rather than out of a table."""

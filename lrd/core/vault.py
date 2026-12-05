@@ -425,10 +425,7 @@ def init_vault(vault_path: Path) -> tuple[str, str]:
     age_recipient = get_age_recipient(age_identity)
 
     # Create empty vault structure
-    initial_secrets: dict[str, Any] = {
-        "llm": {"api_key": ""},
-        "matrix": {"homeserver": "", "token": "", "rooms": []},
-    }
+    initial_secrets: dict[str, Any] = {"llm": {"api_key": ""}}
     encrypt_vault(initial_secrets, vault_path, age_recipient)
 
     return mnemonic, age_recipient

@@ -135,12 +135,77 @@ def cmd_vault_init(args: argparse.Namespace) -> int:
     print("\u2500" * 52)
     print()
     print(f"Vault created: {vault_path}")
+    _keep_identity(Path(args.data_path), mnemonic)
     print()
     print("Next steps:")
     print("  1. Store the mnemonic securely (password manager, paper backup)")
     print("  2. Set LRD_MNEMONIC environment variable or enter when prompted")
     print("  3. Run: lrd vault set llm.api_key <your-api-key>")
 
+    return 0
+
+
+def _keep_identity(data_path: Path, mnemonic: str) -> bool:
+    """Put the identity key in the vault, saying what happened either way."""
+    from lrd.identity.agent import load_agent
+    from lrd.identity.keyring import backup
+
+    try:
+        name = load_agent(data_path / "agent.md").name
+    except Exception as error:
+        err(f"Could not read the agent's name, so its identity key is not in the vault: {error}")
+        return False
+    result = backup(data_path, name, mnemonic)
+    if not result.success:
+        err(f"Identity key not kept in the vault: {result.error}")
+        return False
+    print("Identity key kept in the vault: `lrd clone` restores it from the mnemonic.")
+    return True
+
+
+@command(
+    "vault keep-identity",
+    operator_only=True,
+    help="Keep this instance's identity key in the vault, so a clone can restore it",
+)
+def cmd_vault_keep_identity(args: argparse.Namespace) -> int:
+    from lrd.core.vault import validate_mnemonic
+
+    if not (Path(args.data_path) / "private" / "secrets.sops.yaml").exists():
+        err("No vault. Run 'lrd vault init' first; it keeps the identity key itself.")
+        return 1
+    mnemonic = _mnemonic()
+    if mnemonic is None:
+        return 1
+    if not validate_mnemonic(mnemonic):
+        err("Invalid mnemonic")
+        return 1
+    return 0 if _keep_identity(Path(args.data_path), mnemonic) else 1
+
+
+@command(
+    "vault restore-identity",
+    operator_only=True,
+    help="Write the identity key back from the vault (after `lrd clone`)",
+)
+def cmd_vault_restore_identity(args: argparse.Namespace) -> int:
+    from lrd.core.vault import validate_mnemonic
+    from lrd.identity.agent import load_agent
+    from lrd.identity.keyring import restore
+
+    data_path = Path(args.data_path)
+    agent = load_agent(data_path / "agent.md")
+    mnemonic = _mnemonic()
+    if mnemonic is None:
+        return 1
+    if not validate_mnemonic(mnemonic):
+        err("Invalid mnemonic")
+        return 1
+    result = restore(data_path, agent.name, agent.fingerprint, mnemonic)
+    if not result.success:
+        err(f"Identity key not restored: {result.error}")
+        return 1
+    print(f"Identity key restored: {result.value}")
     return 0
 
 
@@ -185,6 +250,9 @@ def cmd_vault_set(args: argparse.Namespace) -> int:
     try:
         update_vault_secret(vault_path, mnemonic, key_path, value)
         print(f"Secret updated: {key_path}")
+        from lrd.identity.keyring import commit_vault
+
+        commit_vault(args.data_path, f"vault: set {key_path}")
     except Exception as e:
         err(f"{e}")
         return 1

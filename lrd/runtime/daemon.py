@@ -401,6 +401,10 @@ class AgentDaemon(
 
         ensure_repo(self.data_path, migrate=True)
         staterepo.ensure(self.data_path, migrate=True)
+        from lrd.core import instance_repo
+
+        if home := instance_repo.root(self.data_path):
+            instance_repo.exclude_host_files(home)
 
         # The commit index, rebuilt on startup exactly as its module says it
         # is. It never was: nothing called `rebuild_index`, so `index.json`
@@ -616,14 +620,21 @@ class AgentDaemon(
         """
         import fcntl
 
-        path = self.data_path / "workspace" / "daemon.lock"
+        from lrd.core.process import daemon_lock
+
+        path = daemon_lock(self.data_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("w")
+        # Append mode, truncated only once the lock is ours: opening with "w"
+        # emptied the running daemon's pid before failing to take the lock,
+        # and `lrd daemon --stop` reads that pid.
+        handle = path.open("a+")
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             handle.close()
             return None
+        handle.seek(0)
+        handle.truncate()
         handle.write(f"{os.getpid()}\n")
         handle.flush()
         return handle

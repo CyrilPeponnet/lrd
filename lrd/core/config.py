@@ -78,7 +78,33 @@ def load_config(path: str | Path) -> dict[str, Any]:
     with path.open() as f:
         data = yaml.safe_load(f) or {}
 
+    # What belongs to this host (paths, the sandbox, executor binaries) goes
+    # in `config.local.yaml` beside it, which never leaves the host: the
+    # instance repo excludes it, so `config.yaml` can travel with the instance
+    # (docs/DESIGN.md, "Portability").
+    local = local_path(path)
+    if local.exists():
+        with local.open() as f:
+            data = merge(data, yaml.safe_load(f) or {})
+
     return substitute_in_dict(data)
+
+
+def local_path(path: str | Path) -> Path:
+    """`config.local.yaml` for `config.yaml`."""
+    path = Path(path)
+    return path.with_name(f"{path.stem}.local{path.suffix}")
+
+
+def merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    """`over` on top of `base`: mappings merge key by key, anything else replaces."""
+    merged = dict(base)
+    for key, value in over.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
 
 
 def get_nested(data: dict[str, Any], *keys: str, default: Any = None) -> Any:

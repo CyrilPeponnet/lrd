@@ -195,3 +195,33 @@ def is_command_available(command: str) -> bool:
     import shutil
 
     return shutil.which(command) is not None
+
+
+def daemon_lock(data_path: str | Path) -> Path:
+    return Path(data_path) / "workspace" / "daemon.lock"
+
+
+def daemon_pid(data_path: str | Path) -> int | None:
+    """The pid of the daemon running against this instance, or None.
+
+    The lock FILE outlives the process that held it (flock releases on exit,
+    the file stays), so its existence means "a daemon ran here once". The
+    authoritative test is the one the daemon itself uses: try to take the
+    lock. Opened read-only, so looking never truncates the pid it holds.
+    """
+    import fcntl
+
+    path = daemon_lock(data_path)
+    if not path.is_file():
+        return None
+    try:
+        with path.open("r") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                text = handle.read().strip()
+                return int(text) if text.isdigit() else 0
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            return None
+    except OSError:
+        return None

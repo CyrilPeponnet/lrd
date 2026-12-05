@@ -293,6 +293,9 @@ def create_instance(
         # Create directory and initialize git
         target_path.mkdir(parents=True)
         git.init(target_path)
+        from lrd.core import instance_repo
+
+        instance_repo.exclude_host_files(target_path)
 
         # Configure git identity for the new repo
         subprocess.run(
