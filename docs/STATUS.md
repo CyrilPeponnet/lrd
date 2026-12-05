@@ -38,8 +38,9 @@ LRD is **alpha**: built, tested and running, but not yet proven at scale.
 - **Portability**: an instance is a git URL plus 24 words (see
   [DESIGN.md, "Portability"](DESIGN.md#portability)). Built: one repository
   with `main`, `memory` and `state` branches, the debounced push (`lrd push`),
-  `lrd clone`, `lrd daemon --stop`, the identity key kept in the vault, and
-  `config.local.yaml`. Next: the lease, so two hosts cannot run one instance.
+  `lrd clone`, `lrd daemon --stop`, the identity key kept in the vault,
+  `config.local.yaml`, and the two-host checks (a stale copy refuses to start,
+  a host that loses a push stops taking work). No lease, by decision.
 - **Control center:** confirm-before-run, reopen, reminders, and stopping a run
   in progress. `stop` only cancels queued or parked work today.
 - **A daily idle dream.** Today only the goal-count cadence exists.

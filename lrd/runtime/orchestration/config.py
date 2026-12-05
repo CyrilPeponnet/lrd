@@ -71,6 +71,9 @@ class DaemonConfig:
     # How many recent transcripts travel with it, besides those of tasks in
     # flight. 0 pushes none.
     push_transcripts: int = 200
+    # Start even though the remote has commits this host lacks (`lrd daemon
+    # --force`). Set from the command line for one start, never in a file.
+    start_behind_remote: bool = False
 
     # Dreaming (worktree-isolated scheduled goal, admitted by checks)
     enable_maintenance: bool = True

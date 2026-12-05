@@ -393,6 +393,12 @@ random, so it travels inside the vault on `main` (`identity/keyring.py`); the
 24 words unlock it. `config.local.yaml` is merged over `config.yaml` by
 `load_config` and kept out of git by `.git/info/exclude`.
 
+There is no lease, by decision (DESIGN.md, "Two hosts"). A daemon refuses to
+start when the remote has commits this host lacks (`instance_remote.moved_on`,
+`--force` to override), and a host whose push is refused stops claiming work
+(`_superseded`). Never force-push `main`, `memory` or `state` to get around
+either.
+
 ```
 data/
 ├── agent.md         # identity, persona, offers, tools:

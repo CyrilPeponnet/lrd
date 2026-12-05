@@ -331,9 +331,22 @@ the fleet remote, which peers read.
   forced and pruned. The daemon refuses a remote equal to the fleet remote.
   A successful push is not written to the run log, which is on `state`: that
   entry would itself be the next change to push.
-- **Lease.** One daemon runs an instance. A lease ref on the remote names the
-  host and an expiry, renewed by compare-and-swap push. A second host refuses to
-  start while the lease is live, unless told `--take-over`.
+- **Two hosts.** The normal move (`daemon --stop`, then `clone`) never runs two
+  hosts at once, so two checks guard against the mistake instead of a lease:
+  - A daemon refuses to start when the remote has commits on `main`, `memory`
+    or `state` that its host lacks: the instance ran elsewhere after this copy
+    was pushed, as when an old host is restarted after a move. `--force`
+    overrides it for one start. An unreachable remote is reported and does not
+    block.
+  - A host whose push is refused because another host pushed stops claiming
+    work, says so, and waits for a person. Tasks in flight finish.
+
+  What is left: two hosts started from the same point and both running before
+  either pushes. The first push, at most 5 minutes in, settles it, and only the
+  loser's in-flight work is duplicated. A lease (a ref naming the host and an
+  expiry, renewed by compare-and-swap) would close that window too. It was
+  left out because it needs renewal, expiry, clock skew and a take-over path
+  for a case that only a mistake produces.
 - **Identity.** The identity key is a random ed25519 key, so no mnemonic can
   re-derive it. It is kept in the vault instead (`lrd vault init` does this, and
   `lrd vault keep-identity` does it for an existing vault). The vault is

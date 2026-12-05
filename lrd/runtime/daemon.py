@@ -232,6 +232,7 @@ class AgentDaemon(
 
         self._push_debounce: Debounce = Debounce()
         self._push_refused: bool = False
+        self._superseded: bool = False
         self._last_push_error: str = ""
         # An executor that cannot start drains the queue at seconds a task:
         # measured, 54 tasks and a dozen evolution proposals spent in two
@@ -376,6 +377,13 @@ class AgentDaemon(
             )
             return
 
+        # Before anything is re-queued or migrated: a copy the instance has
+        # moved on from must not touch its board at all.
+        if problem := await asyncio.to_thread(self._refuses_stale_start):
+            print(problem)
+            lock.close()
+            return
+
         from lrd.core.console import info
 
         info(
@@ -482,6 +490,7 @@ class AgentDaemon(
                     not self._shutdown_requested
                     and len(in_flight) < self.config.max_concurrent
                     and time.monotonic() >= self._claims_paused_until
+                    and not self._superseded
                 ):
                     try:
                         task = await asyncio.to_thread(self._next_claimable, len(in_flight))

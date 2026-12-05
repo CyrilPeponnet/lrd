@@ -273,6 +273,11 @@ def _declared_capabilities(config_path: str = "config.yaml") -> list[str]:
             help="Disable LLM evaluation after task execution.",
         ),
         arg(
+            "--force",
+            action="store_true",
+            help="Start even though the instance remote has commits this host lacks.",
+        ),
+        arg(
             "--stop",
             action="store_true",
             help="Stop the running daemon: finish its tasks, commit its state, push it, exit.",
@@ -324,6 +329,8 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     if getattr(args, "no_evaluation", False):
         cfg.enable_evaluation = False
     cfg.max_goals_per_run = args.max_goals
+    if getattr(args, "force", False):
+        cfg.start_behind_remote = True
 
     # CLI connectors override config. The flag *selects* which connectors to
     # run, it does not describe them: a connector that needs settings (fleet
@@ -430,6 +437,15 @@ def _stop(data_path: Path, config_path: Path) -> int:
     home = instance_repo.root(data_path)
     if not url or home is None:
         return 0
+    moved = instance_remote.moved_on(home, url)
+    if moved.success and moved.value:
+        warn_(
+            f"Another host pushed this instance: the remote has commits on "
+            f"{', '.join(moved.value)} that this host does not, and this host's own "
+            "changes there will not be accepted. This copy is no longer the instance; "
+            "`lrd clone` it again to continue here."
+        )
+        return 1
     behind = instance_remote.unpushed(home, url)
     if not behind.success:
         warn_(f"Could not check the remote: {behind.error}")

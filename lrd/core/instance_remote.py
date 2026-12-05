@@ -40,6 +40,10 @@ TRANSCRIPT_BRANCH = "transcripts"
 QUIET = 30.0
 CEILING = 300.0
 
+#: How a push that lost to another host's begins. Callers test for it: losing
+#: means this host must stop working, not retry.
+SUPERSEDED = "the remote has commits this host does not"
+
 
 @dataclass
 class Debounce:
@@ -120,8 +124,7 @@ def push(home: Path, url: str, transcripts: bool = True) -> Result[str]:
         reason = (result.stderr or result.stdout).strip()
         if any(line.startswith("!") for line in result.stdout.splitlines()):
             reason = (
-                "the remote has commits this host does not: another host pushed this "
-                f"instance. Nothing was forced.\n{reason}"
+                f"{SUPERSEDED}: another host pushed this instance. Nothing was forced.\n{reason}"
             )
         return Result.fail(reason)
     updated = [
@@ -150,3 +153,34 @@ def unpushed(home: Path, url: str) -> Result[list[str]]:
             if (local := git.resolve_ref(f"refs/heads/{b}", home)) and remote.get(b) != local
         ]
     )
+
+
+def moved_on(home: Path, url: str) -> Result[list[str]]:
+    """The branches of `BRANCHES` on which the remote has commits this host lacks.
+
+    Non-empty means the instance ran somewhere else after this copy was last
+    pushed: starting here would fork it. Fetched into `refs/lrd/remote/`, so
+    nothing this host works on is touched. A branch the remote does not have
+    yet (nothing pushed) is not a difference.
+    """
+    specs = [f"+refs/heads/{b}:refs/lrd/remote/{b}" for b in BRANCHES]
+    fetched = git._run_git("fetch", "--quiet", "--no-tags", url, *specs, cwd=home, check=False)
+    if fetched.returncode != 0:
+        if "couldn't find remote ref" in fetched.stderr:
+            # An empty remote, or one missing a branch: fetch each one alone.
+            for spec in specs:
+                git._run_git("fetch", "--quiet", "--no-tags", url, spec, cwd=home, check=False)
+        else:
+            return Result.fail(fetched.stderr.strip() or "remote unreachable")
+    ahead = []
+    for branch in BRANCHES:
+        theirs = git.resolve_ref(f"refs/lrd/remote/{branch}", home)
+        ours = git.resolve_ref(f"refs/heads/{branch}", home)
+        if not theirs or theirs == ours:
+            continue
+        contained = git._run_git(
+            "merge-base", "--is-ancestor", theirs, ours or theirs, cwd=home, check=False
+        )
+        if not ours or contained.returncode != 0:
+            ahead.append(branch)
+    return Result.ok(ahead)

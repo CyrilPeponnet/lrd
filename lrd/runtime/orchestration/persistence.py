@@ -73,6 +73,8 @@ class PersistenceMixin:
             self._last_push_error = ""
             return
         self._push_debounce.failed(time.monotonic())
+        if (result.error or "").startswith(instance_remote.SUPERSEDED):
+            self._superseded_by_remote()
         # Retried every quiet period; said once per distinct error, so an
         # unreachable remote is one warning and not one every 30 seconds.
         if result.error != self._last_push_error:
@@ -80,3 +82,54 @@ class PersistenceMixin:
             self._degraded(
                 "push the instance", RuntimeError(result.error), event="instance_push_failed"
             )
+
+    def _superseded_by_remote(self: AgentDaemon) -> None:
+        """Another host pushed this instance: stop taking work, and say so.
+
+        Retrying cannot help, and working on would only grow a copy nobody
+        will see: every task here becomes a commit the remote will refuse.
+        Tasks in flight finish; nothing new is claimed. A person decides which
+        host is the instance (`lrd daemon --stop` here, or on the other one).
+        """
+        if self._superseded:
+            return
+        self._superseded = True
+        from lrd.core.console import err
+
+        err(
+            "Another host is running this instance: it pushed commits this host does "
+            "not have. No new task will start here. Stop this daemon "
+            "(`lrd daemon --stop`) and keep the other, or stop the other and "
+            "re-clone here."
+        )
+        self._degraded(
+            "keep running here",
+            RuntimeError("another host pushed this instance"),
+            event="instance_superseded",
+        )
+
+    def _refuses_stale_start(self: AgentDaemon) -> str:
+        """Why this host must not start, or "" when it may.
+
+        The likely mistake after a move: the old host's daemon started again.
+        Its copy is behind the remote, and running it would fork the instance.
+        An unreachable remote does not block a start; it is said, not guessed.
+        """
+        target = self._push_target()
+        if target is None or self.config.start_behind_remote:
+            return ""
+        home, url = target
+        moved = instance_remote.moved_on(home, url)
+        if not moved.success:
+            from lrd.core.console import warn
+
+            warn(f"Could not check the instance remote, starting anyway: {moved.error}")
+            return ""
+        if not moved.value:
+            return ""
+        return (
+            f"Error: this instance moved on elsewhere. The remote ({url}) has commits on "
+            f"{', '.join(moved.value)} that this host does not, so another host ran it "
+            "after this copy was last pushed. Starting here would fork it. Clone it again "
+            "(`lrd clone`), or pass --force to start anyway."
+        )

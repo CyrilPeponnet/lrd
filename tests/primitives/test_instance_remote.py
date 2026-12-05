@@ -218,3 +218,63 @@ class TestDaemon:
         asyncio.run(daemon._maybe_push_instance(force=True))
 
         assert {"main", "memory", "state"} <= _refs(bare)
+
+
+class TestTwoHosts:
+    """The checks that stand in for a lease: a stale copy may not start, and a
+    host that loses a push stops taking work."""
+
+    def _diverge(self, instance: Path, bare: Path, tmp_path: Path) -> None:
+        """Push, then let a second host push memory this one never sees."""
+        home = instance.parent
+        assert instance_remote.push(home, str(bare)).success
+        other = tmp_path / "other"
+        subprocess.run(["git", "clone", "-q", "-b", "memory", str(bare), str(other)], check=True)
+        _git(
+            other,
+            "-c",
+            "user.email=o@x",
+            "-c",
+            "user.name=o",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "learned elsewhere",
+        )
+        _git(other, "push", "-q", "origin", "memory")
+
+    def test_nothing_pushed_yet_is_not_moved_on(self, instance: Path, bare: Path) -> None:
+        assert instance_remote.moved_on(instance.parent, str(bare)).value == []
+
+    def test_this_host_ahead_is_not_moved_on(self, instance: Path, bare: Path) -> None:
+        home = instance.parent
+        instance_remote.push(home, str(bare))
+        (instance / "memory" / "MEMORY.md").write_text("# Memory\n- here\n")
+        memory._commit(instance, "learn: here")
+        assert instance_remote.moved_on(home, str(bare)).value == []
+
+    def test_a_stale_copy_may_not_start(self, instance: Path, bare: Path, tmp_path: Path) -> None:
+        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
+
+        self._diverge(instance, bare, tmp_path)
+        daemon = AgentDaemon(instance, DaemonConfig(instance_remote=str(bare)))
+
+        assert "moved on elsewhere" in daemon._refuses_stale_start()
+        forced = AgentDaemon(
+            instance, DaemonConfig(instance_remote=str(bare), start_behind_remote=True)
+        )
+        assert forced._refuses_stale_start() == ""
+
+    def test_a_lost_push_stops_new_work(self, instance: Path, bare: Path, tmp_path: Path) -> None:
+        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
+
+        self._diverge(instance, bare, tmp_path)
+        (instance / "memory" / "MEMORY.md").write_text("# Memory\n- here\n")
+        memory._commit(instance, "learn: here")
+        daemon = AgentDaemon(instance, DaemonConfig(instance_remote=str(bare)))
+
+        asyncio.run(daemon._maybe_push_instance(force=True))
+
+        assert daemon._superseded
+        assert _git(bare, "log", "-1", "--format=%s", "memory") == "learned elsewhere"
