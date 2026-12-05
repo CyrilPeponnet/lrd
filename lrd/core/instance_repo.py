@@ -55,6 +55,8 @@ def attach(data_path: str | Path, subdir: str, branch: str, migrate: bool = Fals
     data_path = Path(data_path)
     target = data_path / subdir
     if is_worktree(target):
+        if not _linked_here(target):
+            _repair(data_path, target)
         return target
     home = root(data_path) if data_path.exists() else None
     if home is None:
@@ -68,6 +70,32 @@ def attach(data_path: str | Path, subdir: str, branch: str, migrate: bool = Fals
     _ensure_branch(home, branch)
     _add_worktree(home, target, branch)
     return target
+
+
+def _linked_here(target: Path) -> bool:
+    """Does `target`'s `.git` file name a gitdir that names `target` back?
+
+    Links are written relative (`worktree.useRelativePaths`), so copying or
+    moving an instance keeps them right. One written absolute (an older git,
+    an instance from before) still names the original after a copy, and
+    the copy's memory would then commit into the original's repository.
+    """
+    try:
+        text = (target / ".git").read_text().strip().removeprefix("gitdir:").strip()
+        gitdir = (target / text).resolve()
+        back = (gitdir / "gitdir").read_text().strip()
+    except OSError:
+        return False
+    return (gitdir / back).resolve() == (target / ".git").resolve()
+
+
+def _repair(data_path: Path, target: Path) -> None:
+    """Point `target` at the worktree entry of *this* instance's repository."""
+    home = root(data_path)
+    if home is None:
+        return
+    git._run_git("config", "worktree.useRelativePaths", "true", cwd=home, check=False)
+    git._run_git("worktree", "repair", str(target), cwd=home, check=False)
 
 
 def _branch_exists(home: Path, branch: str) -> bool:
@@ -106,6 +134,8 @@ def _add_worktree(home: Path, target: Path, branch: str) -> None:
     elif target.exists():
         target.rmdir()
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Relative links survive the instance being copied or moved.
+    git._run_git("config", "worktree.useRelativePaths", "true", cwd=home, check=False)
     git._run_git("worktree", "prune", cwd=home, check=False)
     added = git._run_git("worktree", "add", str(target), branch, cwd=home, check=False)
     if added.returncode != 0:

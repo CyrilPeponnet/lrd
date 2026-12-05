@@ -64,6 +64,14 @@ class DaemonConfig:
     # could not see.
     gate_timeout: int = 300
 
+    # Where this instance's repository is pushed (docs/DESIGN.md,
+    # "Portability"). Empty: nowhere. It must be private, and it is never the
+    # fleet remote, which peers read.
+    instance_remote: str = ""
+    # How many recent transcripts travel with it, besides those of tasks in
+    # flight. 0 pushes none.
+    push_transcripts: int = 200
+
     # Dreaming (worktree-isolated scheduled goal, admitted by checks)
     enable_maintenance: bool = True
     # Off by default: measured on two lab runs, unchecked dreams taught the

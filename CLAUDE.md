@@ -381,7 +381,11 @@ contend and never mix. A `data/` outside any repo keeps standalone repos (most
 tests). Migration from standalone repos runs only at daemon start
 (`migrate=True`), never from a CLI call. Writers to `.bbs/` don't commit; they
 write atomically (`staterepo.write_atomic`) and the daemon snapshots `state`
-every 30s and on shutdown.
+every 30s and on shutdown. With `daemon.instance_remote`, every branch is
+pushed on a debounce (`core/instance_remote.py`: 30s quiet, 5 min ceiling,
+and on shutdown; `lrd push` by hand). `main`/`memory`/`state` are never
+force-pushed. Don't write a run-log event on a successful push: the run log
+is on `state`, so it would schedule the next push forever.
 
 ```
 data/

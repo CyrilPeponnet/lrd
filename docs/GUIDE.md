@@ -739,6 +739,20 @@ its skills and framework via git subtree, carry an Ed25519 identity, and track l
 `lrd update --check|--pull` pulls framework updates; `lrd contribute` pushes
 improvements upward; `lrd lineage --tree` shows the family.
 
+An instance is one git repository: the harness on `main`, memory on `memory`, and the
+board, run log and registries on `state`. To keep a copy elsewhere, point it at a
+**private** remote:
+
+```yaml
+daemon:
+  instance_remote: git@github.com:you/my-agent-instance.git
+  push_transcripts: 200   # recent transcripts that travel with it; 0 for none
+```
+
+The daemon then pushes 30 seconds after the last change (at most 5 minutes apart) and on
+shutdown; `lrd push` pushes now. Never use the fleet remote here: peers read it, and
+this carries memory and transcripts.
+
 ### Vault
 
 Secrets encrypted at rest with SOPS + age in `data/private/secrets.sops.yaml`, keyed from a

@@ -228,6 +228,11 @@ class AgentDaemon(
         self._last_evolution_review = 0.0
         self._last_notify = 0.0
         self._last_state_snapshot: float = 0.0
+        from lrd.core.instance_remote import Debounce
+
+        self._push_debounce: Debounce = Debounce()
+        self._push_refused: bool = False
+        self._last_push_error: str = ""
         # An executor that cannot start drains the queue at seconds a task:
         # measured, 54 tasks and a dozen evolution proposals spent in two
         # minutes on a missing API key, every one recorded as a failure.
@@ -448,6 +453,7 @@ class AgentDaemon(
                     await self._guarded("notifications", self._notify)
 
                 await self._guarded("state snapshot", self._maybe_snapshot_state)
+                await self._guarded("instance push", self._maybe_push_instance)
 
                 # Ripe experiments are reviewed on the tick, not only when a
                 # task finishes. Reviewing from `_process_result` alone meant
@@ -686,6 +692,10 @@ class AgentDaemon(
         # The last word on the board: whatever the final tasks wrote.
         await self._guarded(
             "state snapshot", functools.partial(self._maybe_snapshot_state, force=True)
+        )
+        # And a copy of it elsewhere, so the next host starts from here.
+        await self._guarded(
+            "instance push", functools.partial(self._maybe_push_instance, force=True)
         )
 
         print(f"Daemon stopped. Goals processed: {self._goals_processed}")

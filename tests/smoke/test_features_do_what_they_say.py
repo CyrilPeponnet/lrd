@@ -171,6 +171,47 @@ class TestSkills:
         assert list((instance / "data" / "skills").rglob("fleet/SKILL.md"))
 
 
+class TestPush:
+    """Catches: an instance that exists only on the host it runs on."""
+
+    def test_push_carries_memory_and_the_board_to_the_remote(
+        self, lrd, instance: Path, tmp_path: Path
+    ) -> None:
+        import subprocess
+
+        remote = tmp_path / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        data = instance / "data"
+        lrd("memory", "add", "the build needs make")
+        lrd("bbs", "submit", str(data), "carry me")
+
+        lrd("push", "--remote", str(remote))
+
+        def show(spec: str) -> str:
+            return subprocess.run(
+                ["git", "show", spec], cwd=remote, capture_output=True, text=True
+            ).stdout
+
+        listing = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", "state"],
+            cwd=remote,
+            capture_output=True,
+            text=True,
+        ).stdout
+        memory_files = subprocess.run(
+            ["git", "grep", "-l", "the build needs make", "memory"],
+            cwd=remote,
+            capture_output=True,
+            text=True,
+        ).stdout
+        assert memory_files, "the memory entry is not on the remote's memory branch"
+        assert any(line.startswith("tasks/pending/") for line in listing.splitlines())
+        assert show("main:data/agent.md"), "the harness is not on the remote's main"
+
+    def test_push_refuses_without_a_remote(self, lrd) -> None:
+        lrd("push", expect=1)
+
+
 def _tasks(instance: Path) -> list[dict]:
     """The board, read off disk rather than out of a table."""
     board = instance / "data" / ".bbs" / "tasks"

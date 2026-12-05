@@ -322,10 +322,15 @@ the fleet remote, which peers read.
 
 ### Moving
 
-- **Push.** The daemon pushes `main`, `memory`, `state`, `transcripts` and the
-  `evolve/*` and `archive/*` branches to the instance remote 30 seconds after
-  the last state commit, at most 5 minutes apart under steady load, and once more
-  on shutdown. Debouncing keeps a busy instance from pushing on every task.
+- **Push.** With `daemon.instance_remote` set, the daemon pushes `main`,
+  `memory`, `state`, `transcripts` and the `evolve/*` and `archive/*` branches
+  30 seconds after the last change, at most 5 minutes apart under steady load,
+  and once more on shutdown. `lrd push` does it once, now. `main`, `memory` and
+  `state` only fast-forward: a rejection means another host pushed this
+  instance, and it is reported, never forced over. Experiment branches are
+  forced and pruned. The daemon refuses a remote equal to the fleet remote.
+  A successful push is not written to the run log, which is on `state`: that
+  entry would itself be the next change to push.
 - **Lease.** One daemon runs an instance. A lease ref on the remote names the
   host and an expiry, renewed by compare-and-swap push. A second host refuses to
   start while the lease is live, unless told `--take-over`.

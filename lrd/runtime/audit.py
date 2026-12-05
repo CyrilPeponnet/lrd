@@ -58,6 +58,24 @@ def transcript_events_path(data_path: str | Path, task_id: str) -> Path:
     return Path(data_path) / "workspace" / "transcripts" / f"{task_id}.jsonl"
 
 
+def transcript_working_set(data_path: str | Path, keep: int) -> list[Path]:
+    """The normalized transcripts worth carrying to another host.
+
+    Those of tasks still in flight (running, or parked on a peer or a person),
+    whose resume reads them, plus the `keep` most recent, which triage,
+    dreaming and the survey read. Older ones only a person ever opens.
+    """
+    root = Path(data_path) / "workspace" / "transcripts"
+    if not root.is_dir() or keep <= 0:
+        return []
+    every = sorted(root.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    in_flight = [p.stem for p in (Path(data_path) / ".bbs" / "tasks" / "running").glob("*.json")]
+    chosen = every[:keep] + [
+        p for p in every[keep:] if any(p.stem.startswith(task) for task in in_flight)
+    ]
+    return chosen
+
+
 def write_transcript_events(
     data_path: str | Path, task_id: str, events: list[TranscriptEvent]
 ) -> Path:

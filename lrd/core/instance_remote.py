@@ -1,0 +1,131 @@
+"""Pushing the instance repo to its remote: what goes, and when.
+
+An instance is one repository (`core/instance_repo.py`), so keeping a copy
+elsewhere is one push of a fixed set of branches:
+
+    main, memory, state     fast-forward only. A rejection means another host
+                            pushed this instance, which is never resolved by
+                            force.
+    evolve/*, archive/*     forced and pruned: experiments come and go.
+    transcripts             a snapshot of the working set with no history,
+                            forced on every push (docs/DESIGN.md,
+                            "Transcripts are a working set").
+
+When is the `Debounce`: 30 seconds after the last change, and at most 5
+minutes apart while changes keep coming, so a busy instance does not push on
+every task and a steady one is never more than 5 minutes behind.
+
+The remote must be private. Transcripts hold every file a run read and every
+command it ran, and memory holds what the instance knows.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+
+from lrd.core import git
+from lrd.core.result import Result
+
+#: Pushed fast-forward only.
+BRANCHES = ("main", "memory", "state")
+#: Pushed forced, and pruned on the remote when gone locally.
+FORCED = ("evolve", "archive")
+#: Where the transcript snapshot lives locally, outside `refs/heads` so it is
+#: never a branch anyone checks out. Pushed as the `transcripts` branch.
+TRANSCRIPTS_REF = "refs/lrd/transcripts"
+
+QUIET = 30.0
+CEILING = 300.0
+
+
+@dataclass
+class Debounce:
+    """Decides when a change is pushed: after `quiet`, or at the `ceiling`."""
+
+    quiet: float = QUIET
+    ceiling: float = CEILING
+    seen: str = ""
+    pushed_sig: str = ""
+    pending_since: float | None = None
+    last_change: float = 0.0
+
+    def due(self, signature: str, now: float) -> bool:
+        if signature != self.seen:
+            self.seen = signature
+            self.last_change = now
+            if self.pending_since is None and signature != self.pushed_sig:
+                self.pending_since = now
+        if self.pending_since is None:
+            return False
+        return now - self.last_change >= self.quiet or now - self.pending_since >= self.ceiling
+
+    def pushed(self, signature: str) -> None:
+        self.pushed_sig = signature
+        self.pending_since = None
+
+    def failed(self, now: float) -> None:
+        """Try again a quiet period from now, not on every tick."""
+        self.last_change = now
+        if self.pending_since is not None:
+            self.pending_since = now
+
+
+def signature(home: Path) -> str:
+    """One string that changes whenever any pushed branch moves."""
+    patterns = [f"refs/heads/{b}" for b in BRANCHES] + [f"refs/heads/{p}/" for p in FORCED]
+    listed = git._run_git(
+        "for-each-ref", "--format=%(refname) %(objectname)", *patterns, cwd=home, check=False
+    ).stdout
+    return hashlib.sha256(listed.encode()).hexdigest()
+
+
+def snapshot_transcripts(home: Path, files: list[Path]) -> str:
+    """Point `TRANSCRIPTS_REF` at an orphan commit of `files`; its id, or "".
+
+    A new commit only when the set's content changed, so an idle instance does
+    not re-push an identical snapshot.
+    """
+    if not files:
+        return ""
+    contents = {}
+    for path in files:
+        try:
+            contents[path.name] = path.read_text(errors="replace")
+        except OSError:
+            continue
+    tree = git.write_tree(contents, cwd=home)
+    current = git.resolve_ref(TRANSCRIPTS_REF, home)
+    if current and git.resolve_ref(f"{current}^{{tree}}", home) == tree:
+        return current
+    commit = git.commit_tree(tree, f"transcripts: {len(contents)} runs", cwd=home)
+    git.update_ref(TRANSCRIPTS_REF, commit, home)
+    return commit
+
+
+def push(home: Path, url: str, transcripts: bool = True) -> Result[str]:
+    """Push every instance branch to `url`. `ok(summary)` or `fail(git's words)`."""
+    refspecs = [
+        f"refs/heads/{b}:refs/heads/{b}"
+        for b in BRANCHES
+        if git.resolve_ref(f"refs/heads/{b}", home)
+    ]
+    refspecs += [f"+refs/heads/{p}/*:refs/heads/{p}/*" for p in FORCED]
+    if transcripts and git.resolve_ref(TRANSCRIPTS_REF, home):
+        refspecs.append(f"+{TRANSCRIPTS_REF}:refs/heads/transcripts")
+    result = git._run_git("push", "--porcelain", "--prune", url, *refspecs, cwd=home, check=False)
+    if result.returncode != 0:
+        reason = (result.stderr or result.stdout).strip()
+        if any(line.startswith("!") for line in result.stdout.splitlines()):
+            reason = (
+                "the remote has commits this host does not: another host pushed this "
+                f"instance. Nothing was forced.\n{reason}"
+            )
+        return Result.fail(reason)
+    updated = [
+        line.split("\t")[1].split(":")[-1].removeprefix("refs/heads/")
+        for line in result.stdout.splitlines()
+        if line[:1] in ("*", "+", "-", " ") and "\t" in line
+    ]
+    return Result.ok(", ".join(updated) or "up to date")
