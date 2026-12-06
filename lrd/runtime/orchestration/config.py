@@ -34,13 +34,16 @@ class DaemonConfig:
     # default | detect (repo conventions) | llm (ask a model)
     executor_policy: str = "default"
 
-    # Confinement for every executor this instance spawns. Either a mapping
-    # rendered for `@anthropic-ai/sandbox-runtime`::
+    # Confinement for every executor this instance spawns. Opt-in: absent
+    # (the default), nothing is confined. Either a mapping rendered for
+    # `@anthropic-ai/sandbox-runtime` (`engine/sandbox.py` adds the
+    # allow-list)::
     #
     #     sandbox:
     #       enabled: true
-    #       network: {allowedDomains: [llm.example.com]}
-    #       filesystem: {denyRead: [~/.notes]}
+    #       settings:
+    #         network: {allowedDomains: [api.anthropic.com], deniedDomains: []}
+    #         filesystem: {denyRead: [~/.ssh]}
     #
     # or a raw argv string/list for any other wrapper. One setting for the
     # whole instance: confinement attached to a profile is confinement lost
