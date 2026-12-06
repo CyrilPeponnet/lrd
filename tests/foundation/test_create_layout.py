@@ -23,3 +23,20 @@ class TestDataGitignore:
         assert not _ignored(temp_dir, "data/skills/core/memory/SKILL.md")
         assert _ignored(temp_dir, "data/memory/entities/x.md")
         assert _ignored(temp_dir, "data/workspace/tasks/t/file")
+
+
+class TestANewInstanceCanDoWork:
+    def test_its_executor_is_not_left_in_plan_mode(self, temp_dir: Path) -> None:
+        """Catches: a fresh `lrd create` whose Claude Code ran in `plan`, the
+        adapter's default, and only described every task it was given."""
+        import yaml
+
+        from lrd.capabilities.create import _create_default_config
+        from lrd.engine.pool import ExecutorPool
+        from lrd.runtime.daemon import config_from_dict
+
+        _create_default_config(temp_dir / "config.yaml", "a-01")
+        config = config_from_dict(yaml.safe_load((temp_dir / "config.yaml").read_text())["daemon"])
+        pool = ExecutorPool.from_config(config.executors, config.executor, config.executor_config)
+
+        assert pool.get().permission_mode == "bypassPermissions"

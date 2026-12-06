@@ -136,7 +136,7 @@ daemon:
   executor: claude_code          # or: pi
   executor_config:
     model: sonnet
-    permission_mode: acceptEdits # it must be able to edit and run tests
+    permission_mode: bypassPermissions # it must run tests and commit
   max_concurrent: 1
   target_repo: /tmp/toy-calc     # ← the repo it maintains
   evolution_every: 4             # low cadence so you can watch a proposal fire
@@ -803,7 +803,7 @@ daemon:
   executor: claude_code        # claude_code | pi
   executor_config:             # passed to the adapter
     model: sonnet              #   claude_code: model, permission_mode, max_turns, max_budget_usd
-    permission_mode: acceptEdits
+    permission_mode: bypassPermissions  # plan/acceptEdits cannot run commands or commit
   task_timeout: 1800           # hard kill per run (seconds)
 
   # Execution

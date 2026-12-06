@@ -620,6 +620,11 @@ def _create_default_config(config_path: Path, name: str) -> None:
         },
         "daemon": {
             "executor": "claude_code",
+            # The adapter's own default is `plan`, in which Claude Code only
+            # describes the work: a new instance did nothing. `acceptEdits`
+            # cannot run commands or commit either. Confine it with
+            # `daemon.sandbox` rather than by withholding its tools.
+            "executor_config": {"permission_mode": "bypassPermissions"},
             "max_concurrent": 3,
             "enable_evaluation": True,
             "connectors": {},
