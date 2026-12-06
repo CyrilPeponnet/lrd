@@ -81,10 +81,11 @@ def cmd_memory_search(args: argparse.Namespace) -> int:
     args=[arg("file", help="File, e.g. procedures/git", completer=memory_files)],
 )
 def cmd_memory_show(args: argparse.Namespace) -> int:
-    from lrd.capabilities.memory import backlinks, root
+    from lrd.capabilities.memory import backlinks, refresh, root
     from lrd.core.console import console, escape
 
     data_path = Path(args.data_path)
+    refresh(data_path)
     name = args.file if args.file.endswith(".md") else f"{args.file}.md"
     path = root(data_path) / name
     if not path.is_file() or ".." in Path(name).parts:

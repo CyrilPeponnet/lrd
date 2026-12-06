@@ -19,6 +19,20 @@ def _plain_git() -> Generator[None, None, None]:
     git.forget_trust()
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _hive_cache(tmp_path_factory: pytest.TempPathFactory) -> Generator[None, None, None]:
+    """Hive's cache (memory is a hive) in the test's temp dir, never the user's `~/.cache/hive`."""
+    import os
+
+    saved = os.environ.get("HIVE_CACHE")
+    os.environ["HIVE_CACHE"] = str(tmp_path_factory.mktemp("hive-cache"))
+    yield
+    if saved is None:
+        os.environ.pop("HIVE_CACHE", None)
+    else:
+        os.environ["HIVE_CACHE"] = saved
+
+
 @pytest.fixture
 def temp_dir() -> Generator[Path, None, None]:
     """Create a temporary directory."""

@@ -14,6 +14,11 @@ and files link to each other with ``[[procedures/git]]``. There are no events
 (run history is the run log and the transcripts), no node types, no
 frontmatter and no hot flag: "always loaded" means "in MEMORY.md".
 
+The lessons are kept in a hive (`memory_hive`): the files above are the view
+runs and dreams read and edit, rendered from it, and every commit reads them
+back into it. This module reads and writes the files; `files_in` and
+`_commit` are where the hive comes in.
+
 What replaced the old map, and why: it listed every node in every prompt,
 capped at 8,000 characters, and on two lab instances it was mostly one event
 line per run — 194 events against 16 lessons on one, 413 against 11 on the
@@ -134,13 +139,39 @@ def root(data_path: str | Path) -> Path:
 # can be checked exactly as main is; the plain forms take the instance.
 
 
+def _hive(base: Path) -> bool:
+    from lrd.capabilities import memory_hive
+
+    return memory_hive.is_hive(base)
+
+
+def refresh_in(base: Path, message: str = "", trigger: str = "operator") -> str:
+    """Bring the files at `base` and the hive they are rendered from in step (`memory_hive`).
+
+    Returns the commit that took hand edits into the hive, or ''. Nothing in
+    a confined run, which cannot write memory: it reads the files as they are.
+    """
+    if os.environ.get(CONFINED) or not base.exists() or not _hive(base):
+        return ""
+    from lrd.capabilities import memory_hive
+
+    said = message or format_memory_commit("edit", "memory files edited directly", trigger=trigger)
+    return memory_hive.refresh(base, said, trigger)
+
+
+def refresh(data_path: str | Path) -> str:
+    return refresh_in(root(data_path))
+
+
 def files_in(base: Path) -> list[Path]:
     """Memory's files under `base`: the index, then everything in an area, by path.
 
     Only those. A dream runs in a memory worktree, and an executor leaves its
     own files in its work directory — pi once wrote its context file there —
-    which are not memory and must not fail a dream's admission.
+    which are not memory and must not fail a dream's admission. They are
+    rendered first if the hive moved under them.
     """
+    refresh_in(base)
     if not base.exists():
         return []
     index = base / INDEX
@@ -352,13 +383,32 @@ def memory_writer(data_path: str | Path, timeout: float = 30.0) -> Iterator[None
     runs in another process, and concurrent `git commit` fails on
     `index.lock`. The lock file lives in the ephemeral workspace.
     """
+    with writer_in(root(data_path), timeout):
+        yield
+
+
+def _lock_file(base: Path) -> Path:
+    """The lock for the memory at `base`: an instance's in its workspace, a worktree's in its git dir."""
+    if base.name == "memory":
+        return base.parent / "workspace" / "memory-writer.lock"
+    found = git._run_git("rev-parse", "--absolute-git-dir", cwd=base, check=False).stdout.strip()
+    return Path(found) / "lrd-memory-writer.lock" if found else base / ".lrd-memory-writer.lock"
+
+
+@contextmanager
+def writer_in(base: Path, timeout: float = 30.0) -> Iterator[None]:
+    """`memory_writer` for the memory at `base`: an instance's, or a dream's worktree.
+
+    The one lock every writer of that memory takes: LRD's writes, and keeping
+    its files and the hive in step.
+    """
     global _writer_depth
     with _writer_lock:
         handle = None
         if _writer_depth == 0 and fcntl is not None:
-            lock_dir = Path(data_path) / "workspace"
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            handle = (lock_dir / "memory-writer.lock").open("w")  # noqa: SIM115
+            lock = _lock_file(base)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            handle = lock.open("w")  # noqa: SIM115
             deadline = time.monotonic() + timeout
             while True:
                 try:
@@ -395,20 +445,33 @@ def format_memory_commit(
 
 
 def ensure_repo(data_path: str | Path) -> Path:
-    """The memory worktree (`memory` branch), created with an empty index if missing."""
+    """The memory worktree (`memory` branch), kept in a hive, with an empty index if missing.
+
+    A memory from before the hive is moved into one here, once (`memory_hive.migrate`).
+    """
     from lrd.core import instance_repo
 
+    if os.environ.get(CONFINED):
+        return root(data_path)  # a confined run writes no memory
     base = instance_repo.attach(data_path, "memory", BRANCH)
     ignore_strays(base)
     index = base / INDEX
     if not index.exists():
         index.write_text(EMPTY_INDEX)
+    if not _hive(base):
+        from lrd.capabilities import memory_hive
+
+        memory_hive.migrate(
+            base, format_memory_commit("migrate", "memory into a hive", evidence="{counts}")
+        )
     return base
 
 
-#: Top-level markdown that is not the index is never memory — it is what an
-#: executor left in its work directory. Ignored so a dream cannot commit it.
-STRAY_PATTERNS = ("/*.md", f"!/{INDEX}")
+#: Top-level markdown that is not the index (or Hive's own `index.md` and
+#: `log.md`) is never memory: it is what an executor left in its work
+#: directory, ignored so a dream cannot commit it. The rendered view of the
+#: hive (`procedures/`, `world/`, `people/`) is never committed either.
+STRAY_PATTERNS = ("/*.md", f"!/{INDEX}", "!/index.md", "!/log.md", "/procedures/", "/world/", "/people/")
 
 
 def ignore_strays(base: Path) -> None:
@@ -433,6 +496,10 @@ def ignore_strays(base: Path) -> None:
 
 def _commit(data_path: str | Path, message: str) -> str:
     base = root(data_path)
+    if _hive(base):
+        from lrd.capabilities import memory_hive
+
+        return memory_hive.commit(base, message)
     return git.commit(message, cwd=base)
 
 
@@ -502,11 +569,15 @@ def _commit_dirty(data_path: str | Path) -> Result[str]:
     base = root(data_path)
     if not (base / ".git").exists():
         return Result.ok("")
+    # Lessons a run wrote into the files: into the hive, as what it left
+    taken = refresh_in(
+        base, format_memory_commit("learn", "left uncommitted", trigger="daemon")
+    )
     status = git._run_git("status", "--porcelain", "--untracked-files=all", cwd=base, check=False)
     if status.returncode != 0:
         return Result.fail(status.stderr.strip())
     if not status.stdout.strip():
-        return Result.ok("")
+        return Result.ok(taken)
     files = sorted(
         {line[3:].split(" -> ")[-1].strip() for line in status.stdout.splitlines() if line.strip()}
     )

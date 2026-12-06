@@ -301,6 +301,16 @@ wheels = [
 ]
 
 [[package]]
+name = "hive"
+version = "0.7.0"
+source = { git = "https://github.com/CyrilPeponnet/hive.git?rev=v0.7.0#ced9d17be4509efd85bcb66616b4d936f5928345" }
+dependencies = [
+    { name = "argcomplete" },
+    { name = "pyyaml" },
+    { name = "rich" },
+]
+
+[[package]]
 name = "httpcore"
 version = "1.0.9"
 source = { registry = "https://pypi.org/simple" }
@@ -522,6 +532,7 @@ version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "argcomplete" },
+    { name = "hive" },
     { name = "jinja2" },
     { name = "pyyaml" },
     { name = "rich" },
@@ -559,6 +570,7 @@ requires-dist = [
     { name = "argcomplete", specifier = ">=3.0" },
     { name = "black", marker = "extra == 'dev'", specifier = ">=24.0" },
     { name = "flake8", marker = "extra == 'dev'", specifier = ">=7.0" },
+    { name = "hive", git = "https://github.com/CyrilPeponnet/hive.git?rev=v0.7.0" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'surface'", specifier = ">=0.27" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.13" },

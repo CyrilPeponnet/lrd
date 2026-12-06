@@ -241,6 +241,7 @@ def close_trial(data_path: str | Path, verdict: str, reason: str) -> Result[str]
     git.worktree_remove(trial.worktree, cwd=base, force=True)
     if merged:
         git.branch_delete(TRIAL_BRANCH, force=True, cwd=base)
+        memory.refresh(data_path)
         runlog.append(data_path, "memory_merged", trial.name.removeprefix("memory:"))
     else:
         stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
@@ -296,6 +297,8 @@ def start_memory_job(data_path: str | Path, name: str) -> Result[MemoryJob]:
     worktree.parent.mkdir(parents=True, exist_ok=True)
     if not git.worktree_add(worktree, branch, cwd=base, new_branch=True):
         return Result.fail(f"could not create worktree for job '{name}'")
+    # The lessons are kept in a hive; the job edits the files rendered from it
+    memory.refresh_in(worktree)
 
     return Result.ok(MemoryJob(name=name, branch=branch, worktree=worktree))
 
@@ -336,8 +339,16 @@ def _used(entry: memory.Entry, injected: Counter[str], read: Counter[str]) -> bo
 
 
 def size(root: str | Path) -> int:
-    """Characters of memory under `root`: every Markdown file, index included."""
+    """Characters of memory under `root`, as runs see it: the index and the files.
+
+    A memory kept in a hive is counted by its files, not the items holding them.
+    """
     root = Path(root)
+    from lrd.capabilities import memory_hive
+
+    if memory_hive.is_hive(root):
+        memory.refresh_in(root)
+        return memory_hive.size(root)
     return sum(
         len(p.read_text(encoding="utf-8", errors="replace"))
         for p in root.rglob("*.md")
@@ -474,11 +485,18 @@ def merge_memory_job(
     # admitted ("+11 entries"), found 0 commits ahead, skipped its trial,
     # "merged" nothing, and had its worktree removed: the dream was lost and
     # the log said it merged. Commit what was admitted.
+    message = memory.format_memory_commit("dream", _headline(report), trigger=trigger)
+    if report.strip():
+        # The head: the evidence rows come first in the answer.
+        message += "\n\n" + report.strip()[:4000]
+    # A dream changes memory through its files and the index only. The hive's
+    # items are what admission does not read: a lesson written straight into
+    # one would merge unadmitted, so whatever it did to them is undone.
+    for kept in (".gitignore", "lessons", "index.md", "log.md"):  # one by one: a missing one fails all
+        git._run_git("checkout", "HEAD", "--", kept, cwd=job.worktree, check=False)
+        git._run_git("clean", "-fdq", "--", kept, cwd=job.worktree, check=False)
+    memory.refresh_in(job.worktree, message, trigger=trigger)
     if git._run_git("status", "--porcelain", cwd=job.worktree, check=False).stdout.strip():
-        message = memory.format_memory_commit("dream", _headline(report), trigger=trigger)
-        if report.strip():
-            # The head: the evidence rows come first in the answer.
-            message += "\n\n" + report.strip()[:4000]
         git.commit(message, cwd=job.worktree)
     admission = admit(data_path, job, forget_after, gate_values, trial=bool(trial_pairs))
     runlog.append(
@@ -514,6 +532,7 @@ def merge_memory_job(
         if git.merge(job.branch, message=msg, no_ff=True, cwd=base):
             git.worktree_remove(job.worktree, cwd=base, force=True)
             git.branch_delete(job.branch, force=True, cwd=base)
+            memory.refresh(data_path)
             if ahead.stdout.strip() not in ("", "0"):
                 runlog.append(data_path, "memory_merged", trigger.removeprefix("task:"))
             return Result.ok(admission)

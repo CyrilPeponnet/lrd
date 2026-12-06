@@ -109,6 +109,15 @@ memory/
   calls. `lrd memory add` is for what a person asked to remember.
 - **Forgetting needs usage.** Each run logs which entries it was given or read. An
   unpinned entry may be removed only if no run in the last `forget_after` used it.
+- **Kept in a hive.** The lessons are stored as items of a
+  [Hive](https://github.com/CyrilPeponnet/hive) notebook, one per lesson, with
+  a topic per file; `procedures/` and `world/` are rendered from it and never
+  committed. What a run reads is the same text, to the character. What it adds
+  is for people: `hive --hive data/memory list` or `hive serve` to read it,
+  `hive edit` to correct a lesson, which the next run sees, and each lesson's
+  sources and history. A hand edit to a file is read back into the hive on the
+  next commit, merged lesson by lesson with anything the hive took in
+  meanwhile.
 
 ### Dreaming
 

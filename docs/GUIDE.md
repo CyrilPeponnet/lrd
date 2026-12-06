@@ -258,6 +258,7 @@ python -m lrd memory index                        # MEMORY.md — what every run
 python -m lrd memory search "multiply"
 python -m lrd memory add "calc.py tests live in test_calc.py" --file procedures/calc
 git -C data/memory log                            # every change: <type>: summary, Trigger:, Evidence:
+hive --hive data/memory serve                     # the lessons in the browser, with their sources
 python -m lrd bbs tasks stats                     # tokens/cost/tool calls per executor
 ```
 
@@ -446,6 +447,12 @@ data/memory/
   inside a task, `LRD_TASK_ID` becomes the source. Everything else is dreaming's job.
 - **Usage is logged, not stored**: each run records which entries it was given or read
   (`memory_used` events), and that is what decides whether an entry may be forgotten.
+
+The lessons are kept in a [Hive](https://github.com/CyrilPeponnet/hive) notebook, one
+item per lesson and a topic per file; `procedures/` and `world/` are rendered from it for
+runs and never committed. Read or correct memory with Hive's tools
+(`hive --hive data/memory list`, `hive edit <item> '…'`): the next run sees the change.
+Editing a file by hand works too; it is read back into the hive on the next write.
 
 `lrd memory check` reports budget, links and sources. Writes are serialized by a lock that
 spans processes, so a task's `lrd memory add` is ordered against the daemon's own commits.

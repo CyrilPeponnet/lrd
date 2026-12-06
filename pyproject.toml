@@ -22,6 +22,8 @@ dependencies = [
     "rich>=13.0",
     "rich-argparse>=1.5",   # colored --help across all subcommands
     "argcomplete>=3.0",     # shell completion, incl. live task ids
+    # memory's store (lrd/capabilities/memory_hive.py), from its repository
+    "hive @ git+https://github.com/CyrilPeponnet/hive.git@v0.7.0",
 ]
 
 [project.optional-dependencies]
@@ -67,6 +69,9 @@ Repository = "https://github.com/CyrilPeponnet/lrd"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true  # hive, from git
 
 [tool.hatch.build.targets.wheel]
 packages = ["lrd"]

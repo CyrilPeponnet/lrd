@@ -605,6 +605,10 @@ def _create_data_structure(data_path: Path) -> None:
     )
 
 
+#: Where a child installs Hive from: the framework's own requirement.
+HIVE = "hive @ git+https://github.com/CyrilPeponnet/hive.git@v0.7.0"
+
+
 def _create_default_config(config_path: Path, name: str) -> None:
     """Create default configuration file.
 
@@ -660,6 +664,7 @@ dependencies = [
     "rich>=13.0",
     "rich-argparse>=1.5",
     "argcomplete>=3.0",
+    "{HIVE}",
 ]
 
 [project.scripts]
@@ -668,6 +673,9 @@ dependencies = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 """
 
     pyproject_path.write_text(content)

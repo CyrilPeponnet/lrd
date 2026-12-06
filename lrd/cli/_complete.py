@@ -159,7 +159,11 @@ def executor_profiles(parsed_args: Any) -> Iterable[str]:
 @_safe
 def memory_files(parsed_args: Any = None) -> Iterable[str]:
     """Memory files by address, without `.md` (procedures/git, world/api)."""
+    from lrd.capabilities.memory import AREAS, INDEX
+
     memory = _data_path(parsed_args) / "memory"
-    for path in memory.rglob("*.md"):
-        if ".git" not in path.relative_to(memory).parts:
+    if (memory / INDEX).is_file():
+        yield INDEX.removesuffix(".md")
+    for area in AREAS:  # the files, not the hive's items they are rendered from
+        for path in sorted((memory / area).rglob("*.md")):
             yield path.relative_to(memory).with_suffix("").as_posix()

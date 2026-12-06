@@ -71,8 +71,8 @@ history.
 
 Deleted, do not recreate: the v0.4 engine (`bootstrap.py`, `runtime/loop.py`,
 `runtime/llm.py`, `capabilities/spawn.py`, `core/sandbox.py`, action-block
-parsing), the memory graph and map, `persona.py`, Matrix, `runtime/state.py`, and
-memory v3 (the hive store). LRD never parses `<execute>`/`<python>` blocks: that
+parsing), the memory graph and map, `persona.py`, Matrix, `runtime/state.py` and
+`runtime/errors.py`. LRD never parses `<execute>`/`<python>` blocks: that
 is the executor's job.
 
 ## Key patterns
@@ -163,6 +163,16 @@ The design is `docs/DESIGN.md`, "Memory".
   is not writable: `memory add` leaves a request in the run's outbox, which
   the daemon records through `add_entry` (`memory.record_request`), and a
   dream's worktree is committed by the daemon (see "Executor confinement").
+- **The lessons are kept in a hive** (`capabilities/memory_hive.py`): one item
+  per lesson under `lessons/<file>/`, one topic page per file. The files runs
+  and dreams read (`procedures/`, `world/`, `people/`) are **rendered from it
+  and never committed**; `MEMORY.md` stays a tracked file. Every commit reads
+  edited files back into the hive, three-way against what was last rendered
+  (the hand wins on the same lesson). Write items with `save_node`, never
+  Hive's `save`, which rewrites `[[ref]]` in a lesson's text. A dream may
+  change the files and `MEMORY.md` only: its edits to `lessons/` are undone
+  before admission, which reads the files. A confined run's reads render
+  nothing. `ensure_repo` moves a pre-hive memory into a hive once.
 - Forgetting needs usage, and usage is a `memory_used` run-log event, never a
   field in memory. A dream may remove an unpinned entry only if no run in
   `forget_after` used it.
@@ -401,8 +411,9 @@ defect it catches; check it by reintroducing that defect.
 
 ## Dependencies
 
-The core dependencies are `pyyaml`, `jinja2`, `rich`, `rich-argparse` and
-`argcomplete`. The default executor needs the **Claude Code CLI**, installed and
+The core dependencies are `pyyaml`, `jinja2`, `rich`, `rich-argparse`,
+`argcomplete` and `hive` (memory's store, installed from its git repository;
+tests put `HIVE_CACHE` in a temp dir). The default executor needs the **Claude Code CLI**, installed and
 authenticated. There is no Anthropic SDK dependency. Optional dependencies are
 `textual` (`lrd[tui]`), `httpx` (`lrd[surface]`, for `lrd surface owui`), `opa`
 (policy checks), `age`/`sops` (vault) and `srt` (sandbox).
