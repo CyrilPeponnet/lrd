@@ -191,44 +191,38 @@ def adopt(data_path: Path, work_dir: Path) -> str:
 #: In an executor's own configuration directory, which it must be able to
 #: write, what the operator's own unconfined sessions load and run: hooks
 #: and settings, instructions, commands, agents, skills, extensions.
-EXECUTOR_CONFIG = {
-    "settings.json": "{}\n",
-    "settings.local.json": "{}\n",
-    "CLAUDE.md": "",
-    "AGENTS.md": "",
-    "SYSTEM.md": "",
-    "keybindings.json": "[]\n",
-    "commands": None,
-    "agents": None,
-    "skills": None,
-    "hooks": None,
-    "plugins": None,
-    "output-styles": None,
-    "extensions": None,
-    "prompts": None,
-    "themes": None,
-}
+EXECUTOR_CONFIG = (
+    "settings.json",
+    "settings.local.json",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "SYSTEM.md",
+    "keybindings.json",
+    "commands",
+    "agents",
+    "skills",
+    "hooks",
+    "plugins",
+    "output-styles",
+    "extensions",
+    "prompts",
+    "themes",
+)
 
 
 def config_denied(config_dirs: list[str] | None) -> list[str]:
-    """The parts of each executor config directory no task may write,
-    created if missing (an empty file or directory changes nothing)."""
-    denied: list[str] = []
-    for config in config_dirs or []:
-        base = Path(config).expanduser()
-        if not base.is_dir():
-            continue
-        for name, empty in EXECUTOR_CONFIG.items():
-            path = base / name
-            try:
-                if empty is None:
-                    path.mkdir(exist_ok=True)
-                elif not path.exists() and not path.is_symlink():
-                    path.write_text(empty)
-            except OSError:
-                continue
-            denied.append(str(path))
-    return denied
+    """The parts of each executor config directory no task may write.
+
+    Missing ones too, and never created: this is the operator's home. A
+    deny names a path whether or not it exists (on Linux srt stands an empty
+    placeholder up for the length of a run, which here changes nothing).
+    """
+    return [
+        str(Path(config).expanduser() / name)
+        for config in config_dirs or []
+        if Path(config).expanduser().is_dir()
+        for name in EXECUTOR_CONFIG
+    ]
 
 
 def _inside(path: Path, roots: list[str]) -> bool:

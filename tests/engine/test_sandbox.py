@@ -233,12 +233,7 @@ class TestWhatATaskMayWrite:
         denied path that does not exist, for as long as each run lasts."""
         _, data = _instance(tmp_path)
         target, work = _target(tmp_path, data)
-        config = tmp_path / "claude"
-        config.mkdir()
-
-        denied = build_settings({}, data, work_dir=work, config_dirs=[str(config)])["filesystem"][
-            "denyWrite"
-        ]
+        denied = build_settings({}, data, work_dir=work)["filesystem"]["denyWrite"]
 
         assert all(Path(p).exists() for p in denied), [p for p in denied if not Path(p).exists()]
 
@@ -303,8 +298,8 @@ class TestWhatATaskMayWrite:
         assert _writes(fs, config / "projects" / "x.jsonl")
         for name in ("settings.json", "CLAUDE.md", "commands", "hooks", "skills", "agents"):
             assert not _writes(fs, config / name), name
-            assert (config / name).exists(), name
-        assert (config / "settings.json").read_text().strip() == "{}"
+        # Catches: placeholders written into the operator's real `~/.claude`.
+        assert not any(config.iterdir())
 
     def test_the_branch_comes_from_the_layout_never_from_head(self, tmp_path: Path) -> None:
         """Catches: a task checking out `main` in its worktree and being
