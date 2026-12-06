@@ -240,6 +240,20 @@ class Task:
 #: The lifecycle is excluded on purpose — a signature over `state` would be
 #: void the moment the task moved from `pending` to `approved`, and the
 #: recipient owns the lifecycle anyway. The submitter owns the request.
+#: Work whose claim is demonstrated rather than averaged. A **defect** is
+#: something broken — "this failure stops happening". A **gap** is something
+#: absent — "this becomes possible". They read differently and they are the
+#: same experiment: a command that fails now and passes when the work is
+#: done. Only a claim about an *average* needs the evolution canary, and
+#: most changes worth making are not that.
+#:
+#: `investigate` is deliberately not here, and the omission is the point: an
+#: investigation produces a finding rather than a change, so there is nothing
+#: to demonstrate and nothing to gate. What bounds it instead is a budget —
+#: `max_open_investigations` — because a verdict that costs nothing to file
+#: is the one a judge will reach for every time if it is allowed to.
+REPRODUCED_KINDS = ("defect", "gap")
+
 SIGNED_FIELDS = (
     "task_id",
     "submitter_id",

@@ -224,11 +224,14 @@ class TestAuthorityInsideATask:
 
 
 class TestATaskCannotWriteWhoMayDoWhat:
-    def test_the_sandbox_denies_trust_and_people(self, tmp_path: Path) -> None:
+    def test_the_sandbox_leaves_trust_and_people_unwritable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         from lrd.engine.sandbox import build_settings
 
-        settings = build_settings({"filesystem": {"denyWrite": [".env"]}}, tmp_path)
-        denied = settings["filesystem"]["denyWrite"]
-        assert ".env" in denied
-        assert str(tmp_path / ".bbs" / "trust.json") in denied
-        assert str(tmp_path / ".bbs" / "people.json") in denied
+        monkeypatch.delenv("TMPDIR", raising=False)  # tmp_path is in it
+        work = tmp_path / "workspace" / "tasks" / "t-1"
+        allowed = build_settings({}, tmp_path, work_dir=work)["filesystem"]["allowWrite"]
+
+        for path in (tmp_path / ".bbs" / "trust.json", tmp_path / ".bbs" / "people.json"):
+            assert not any(str(path).startswith(root.rstrip("/") + "/") for root in allowed)

@@ -12,6 +12,7 @@ change again.
 """
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,13 @@ def files(data_path: str | Path) -> list[Path]:
 
 
 def append(data_path: str | Path, event: str, task_id: str = "", **fields: Any) -> None:
-    """Append one event. Never raises — recording must not break the run."""
+    """Append one event. Never raises — recording must not break the run.
+
+    Not from a confined run, which cannot write the run log
+    (`engine.sandbox`): its history is what the daemon records about it.
+    """
+    if os.environ.get("LRD_CONFINED"):
+        return
     now = datetime.now(UTC)
     record = {"ts": now.isoformat(), "event": event, "task_id": task_id, **fields}
     target = path(data_path, now)

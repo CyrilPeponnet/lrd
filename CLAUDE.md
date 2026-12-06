@@ -160,9 +160,9 @@ The design is `docs/DESIGN.md`, "Memory".
   transcripts and results.
 - **Runs do not write notes.** `lrd memory add` is for what a person asked to
   remember. Everything else is the job of dreaming. Under the sandbox memory
-  is not writable: `memory add` spools a request the daemon records through
-  `add_entry` (`memory.apply_spool`), and a dream's worktree is committed by
-  the daemon (see "Executor confinement").
+  is not writable: `memory add` leaves a request in the run's outbox, which
+  the daemon records through `add_entry` (`memory.record_request`), and a
+  dream's worktree is committed by the daemon (see "Executor confinement").
 - Forgetting needs usage, and usage is a `memory_used` run-log event, never a
   field in memory. A dream may remove an unpinned entry only if no run in
   `forget_after` used it.
@@ -312,27 +312,33 @@ enforcement. The daemon banner says which mode is running.
 
 - `settings:` is passed verbatim to the runtime (`srt` by default). A raw argv
   string or list selects another wrapper. LRD validates none of it.
-- LRD **adds** to `allowWrite`: the data dir, temp dirs and each profile's
-  executor config dir. The settings are rendered **per task**
-  (`_sandbox_for(task, work_dir)`, `workspace/sandbox/`).
-- **A task writes files, and in git only its own branch.** The branch comes
-  from the layout (`sandbox.task_branch`), **never from `HEAD`**. It may write
-  its worktree's gitdir, that one ref, and a private object directory
-  (`GIT_OBJECT_DIRECTORY`); the daemon takes the objects in by content after
-  the run (`executor.settle` → `git.adopt_objects`) and fails the run if its
-  branch is not whole. Every trusted repository is otherwise denied outright,
-  object store included, and so is what the daemon executes or decides by:
-  the policy, `agent.md`, keys, trust, people, the registries, the run log,
-  the sandbox settings, the daemon's work areas except the task's own, and
-  memory, `skills/`, `tools/`, `prompts/` (`sandbox.protected`). A
-  repository inside a writable root other than the data dir gets no grant and
-  is denied whole. Create a denied path before denying it: srt on Linux
-  stands an empty file up on the host for a missing one.
+- **Writes are an allow-list, rendered per task** (`_sandbox_for(task,
+  work_dir)`, `workspace/sandbox/`): the work dir, the run's outbox, its git
+  grant, temp dirs and each profile's executor config dir. **Nothing else of
+  the data dir.** Don't add to it: a new thing a run must change is a new
+  outbox request. An instance inside a writable root is refused at startup
+  (`sandbox.instance_refusal`).
+- **In git, only its own branch.** The branch comes from the layout
+  (`sandbox.task_branch`), **never from `HEAD`**. It may write its worktree's
+  gitdir (less its `gitdir`/`commondir` links), that one ref, and a private
+  object directory (`GIT_OBJECT_DIRECTORY`); the daemon takes the objects in
+  by content after the run (`executor.settle` → `git.adopt_objects`) and fails
+  the run if its branch is not whole. A repository inside a writable root gets
+  no grant and is denied whole. Create a denied path before denying it: srt
+  on Linux stands an empty file up on the host for a missing one.
+- **A run changes the instance through its outbox** (`core.outbox`,
+  `LRD_OUTBOX`): `memory add`, `bbs submit`, `fleet send` and `fleet adopt`
+  leave a request when `LRD_CONFINED` is set, and the daemon does it as itself
+  (`orchestration/outbox.py`), attributing it to the task that owns the
+  outbox, never to what the request says. A command that reads must not write
+  on the side (a lock, a cache, a fetch): `tests/smoke/test_confined_commands.py`
+  runs the run-facing commands through srt. Add a command there when a skill
+  starts documenting it.
 - Executor config dirs (`~/.claude`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`)
   are writable, less what the operator's own sessions load and run: settings,
   `CLAUDE.md`, commands, agents, skills, hooks, plugins (`config_denied`).
-- **Never follow what a task wrote.** The daemon reads the memory spool with
-  `O_NOFOLLOW`, never trusts a request's source, and memory file names are
+- **Never follow what a task wrote.** The daemon reads an outbox with
+  `O_NOFOLLOW` and drops links, FIFOs and directories; memory file names are
   `<area>/<topic>` (`memory._FILE_NAME`), never `..` or a link.
 - **The daemon's git is pinned.** `instance_repo.trust_instance` (daemon init,
   CLI start) names the repositories; `core.git._run_git` then sets `GIT_DIR`

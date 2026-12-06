@@ -60,7 +60,7 @@ def capabilities() -> str:
     """A capabilities file for this `opa` without `DENIED_BUILTINS`, or "".
 
     Written once per process, where no confined run may write: the
-    instance's `workspace/sandbox/` (`engine.sandbox.protected`), never a
+    instance's `workspace/sandbox/` (outside every run's allow-list), never a
     temp dir, which the sandbox makes writable and in which a run could put
     the builtins back.
     """

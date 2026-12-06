@@ -104,7 +104,12 @@ def cmd_fleet_adopt(args: argparse.Namespace) -> int:
         return 1
     _, fleet = built
 
-    peers = {p.agent_id: p for p in (fleet.fetch().value or [])}
+    from lrd.core import outbox
+
+    # A confined run cannot fetch (the fleet repository is the daemon's):
+    # it reads what the daemon's last sync fetched.
+    fetched = fleet.peers() if outbox.confined() else fleet.fetch().value or []
+    peers = {p.agent_id: p for p in fetched}
     peer = peers.get(args.peer)
     if peer is None:
         err(f"No such peer: {args.peer}")
@@ -130,6 +135,13 @@ def cmd_fleet_adopt(args: argparse.Namespace) -> int:
         err(f"{args.peer} publishes no procedure called {name!r}.")
         return 1
 
+    if outbox.confined():
+        queued = outbox.put("memory.adopt", {"peer": args.peer, "procedure": name})
+        if not queued.success:
+            err(queued.error or "could not ask the daemon")
+            return 1
+        ok(f"Queued: the daemon adopts {name} from {args.peer} after this run.")
+        return 0
     adopted = adopt_file(Path(args.data_path), args.peer, f"{name}.md", content)
     if not adopted.success:
         err(adopted.error or "could not adopt")
@@ -617,6 +629,7 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
     """
     from datetime import UTC, datetime
 
+    from lrd.core import outbox
     from lrd.core.console import console, escape, ok
     from lrd.federation.fleet import FleetMessage
     from lrd.federation.routing import rank
@@ -634,7 +647,8 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
     if not recipient:
         # No peer named: pick one that can actually run this
         connector = _fleet_connector(args, daemon, fleet)
-        peers = fleet.fetch().value or []
+        # Confined, the fleet repository is the daemon's to fetch into.
+        peers = fleet.peers() if outbox.confined() else fleet.fetch().value or []
         roster, kin = connector.membership(peers)
         trusted = [p for p in peers if connector.trust(p, roster, kin).grants_work()]
         ordered = rank(
@@ -669,6 +683,30 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
             validate=lambda choice: str(choice) if str(choice) in allowed else None,
         )
         console.print(f"[dim]› {escape(recipient)} chosen: {allowed[recipient].reason()}[/dim]")
+
+    if outbox.confined():
+        # The daemon sends it as itself, under this task's id, to a verified
+        # peer (`orchestration/outbox.py`).
+        queued = outbox.put(
+            "fleet.send",
+            {
+                "to": recipient,
+                "goal": goal,
+                "context": args.context or "",
+                "verifier": args.verifier or "",
+                "priority": args.priority,
+                "needs": needs,
+                "kind": getattr(args, "kind", "") or "",
+                "intent": getattr(args, "intent", "delegate") or "delegate",
+            },
+        )
+        if not queued.success:
+            err(queued.error or "could not ask the daemon")
+            return 1
+        on_task = os.environ.get("LRD_TASK_ID", "")
+        ok(f"Queued for {recipient}: the daemon sends it within seconds, under {on_task}.")
+        print(f"Wait for the answer with: lrd fleet await {on_task}")
+        return 0
 
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     # Sent from inside a task, the work is addressed under that task's id, so

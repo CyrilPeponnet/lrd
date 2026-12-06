@@ -703,6 +703,17 @@ class TasksMixin:
         return f"Commits:\n{commits}\n\nDiffstat:\n{stat.stdout.strip() or '(no changes)'}"[:4000]
 
     async def _execute_with_gate(
+        self: AgentDaemon, task: Task, work_dir: Path, *args: Any, **kwargs: Any
+    ) -> ExecutorResult:
+        """`_run_gated`, then what the run asked the daemon to do: before its
+        result is read, so work it sent to a peer is on its way (and parks the
+        task) and what it filed is on the board (`orchestration/outbox.py`)."""
+        try:
+            return await self._run_gated(task, work_dir, *args, **kwargs)
+        finally:
+            await self._close_outbox(work_dir)
+
+    async def _run_gated(
         self: AgentDaemon,
         task: Task,
         work_dir: Path,

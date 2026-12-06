@@ -1,0 +1,128 @@
+"""The daemon does what a confined run asked for (`orchestration/outbox.py`).
+
+The task is the one whose run was given the outbox, never one a request
+names; what it may ask for is a short list, each done with the checks the
+daemon would apply to its own work.
+"""
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from lrd.core import outbox
+
+
+@pytest.fixture
+def daemon(tmp_path: Path):
+    from lrd.federation.bbs import BBS
+    from lrd.identity.agent import create_agent, load_agent, save_agent
+    from lrd.runtime.daemon import AgentDaemon, DaemonConfig
+
+    data = tmp_path / "data"
+    data.mkdir()
+    save_agent(create_agent(name="a-01", data_path=data), data / "agent.md")
+    daemon = AgentDaemon(data, DaemonConfig())
+    agent = load_agent(data / "agent.md")
+    daemon._agent = agent
+    daemon._bbs = BBS(data, agent.name, agent.fingerprint)
+    return daemon
+
+
+def _ask(daemon, work_dir: Path, kind: str, request: dict) -> Path:
+    box = outbox.for_work_dir(daemon.data_path, work_dir)
+    box.mkdir(parents=True, exist_ok=True)
+    (box / f"{kind}.{len(list(box.iterdir()))}.json").write_text(json.dumps(request))
+    return box
+
+
+def _events(daemon, name: str) -> list[dict]:
+    from lrd.core import runlog
+
+    return list(runlog.read(daemon.data_path, name))
+
+
+class TestWhatARunMayAskFor:
+    def test_a_lesson_is_recorded_under_the_task_that_asked(self, daemon) -> None:
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        box = _ask(
+            daemon,
+            work,
+            "memory.add",
+            {"text": "Staging lives on db-2", "file": "world/staging", "source": "operator"},
+        )
+
+        asyncio.run(daemon._close_outbox(work))
+
+        text = (daemon.data_path / "memory" / "world" / "staging.md").read_text()
+        assert "db-2" in text and "[source: task:task-1;" in text
+        assert not box.exists()
+
+    def test_a_task_is_filed_on_this_board_and_waits_for_a_person(self, daemon) -> None:
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        _ask(daemon, work, "bbs.submit", {"goal": "Tidy the changelog", "priority": "high"})
+
+        asyncio.run(daemon._close_outbox(work))
+
+        (filed,) = daemon._bbs.get_all_tasks()
+        assert filed.goal == "Tidy the changelog" and filed.priority == "high"
+        assert "filed by task:task-1" in filed.context
+        assert filed.state.value == "pending"
+
+    def test_a_defect_that_does_not_reproduce_is_not_filed(self, daemon) -> None:
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        work.mkdir(parents=True)
+        daemon._own_outbox(work, "task-1")
+        _ask(daemon, work, "bbs.submit", {"goal": "Fix x", "kind": "defect", "verifier": "true"})
+
+        asyncio.run(daemon._close_outbox(work))
+
+        assert daemon._bbs.get_all_tasks() == []
+        assert any(
+            "does not fail" in e.get("reason", "") for e in _events(daemon, "outbox_refused")
+        )
+
+    def test_work_for_a_peer_needs_a_fleet_and_a_verified_peer(self, daemon) -> None:
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "do x"})
+
+        asyncio.run(daemon._close_outbox(work))
+
+        assert [e["kind"] for e in _events(daemon, "outbox_refused")] == ["fleet.send"]
+
+    def test_an_unknown_request_is_refused(self, daemon) -> None:
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        _ask(daemon, work, "bbs.approve", {"task_id": "x"})
+
+        asyncio.run(daemon._close_outbox(work))
+
+        assert [e["kind"] for e in _events(daemon, "outbox_refused")] == ["bbs.approve"]
+
+
+class TestAnOutboxNobodyOwns:
+    def test_its_requests_are_dropped(self, daemon) -> None:
+        """Catches: a run writing into another outbox (or one left from
+        before a restart) and the daemon acting on it for nobody."""
+        work = daemon.data_path / "workspace" / "tasks" / "stale"
+        box = _ask(daemon, work, "bbs.submit", {"goal": "Injected"})
+
+        asyncio.run(daemon._drain_outboxes())
+
+        assert daemon._bbs.get_all_tasks() == []
+        assert not box.exists()
+        assert _events(daemon, "outbox_dropped")
+
+    def test_a_running_task_s_requests_are_done_while_it_runs(self, daemon) -> None:
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        box = _ask(daemon, work, "bbs.submit", {"goal": "Later"})
+
+        asyncio.run(daemon._drain_outboxes())
+
+        assert len(daemon._bbs.get_all_tasks()) == 1
+        assert box.exists()  # still the running task's

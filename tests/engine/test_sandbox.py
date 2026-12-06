@@ -72,8 +72,9 @@ class TestSettings:
         assert out["allowAppleEvents"] is False
         assert out["somethingAddedLater"] == {"x": 1}
 
-    def test_the_instance_can_write_its_own_data(self, tmp_path: Path) -> None:
-        assert str(tmp_path) in build_settings({}, tmp_path)["filesystem"]["allowWrite"]
+    def test_a_run_with_no_work_dir_writes_nothing_of_the_instance(self, tmp_path: Path) -> None:
+        """The judge and the evaluator: temp dirs, and nothing of the data dir."""
+        assert not _writes(build_settings({}, tmp_path)["filesystem"], tmp_path / "x")
 
     def test_executor_config_dirs_are_writable(self, tmp_path: Path) -> None:
         """pi locks inside its config dir; denied, the run dies before it starts."""
@@ -85,7 +86,6 @@ class TestSettings:
         out = build_settings({"filesystem": {"allowWrite": ["/srv/extra"]}}, tmp_path)
 
         assert "/srv/extra" in out["filesystem"]["allowWrite"]
-        assert str(tmp_path) in out["filesystem"]["allowWrite"]
 
     def test_nothing_else_is_touched(self, tmp_path: Path) -> None:
         """allowWrite gains LRD's paths and denyWrite what LRD must keep out of
@@ -95,18 +95,37 @@ class TestSettings:
         )
 
         assert out["filesystem"]["denyRead"] == ["~/.ssh"]
-        denied = out["filesystem"]["denyWrite"]
-        assert denied[0] == ".env"
-        assert str(tmp_path / ".bbs" / "trust.json") in denied
-        assert str(tmp_path / ".bbs" / "people.json") in denied
+        assert out["filesystem"]["denyWrite"][0] == ".env"
 
     def test_a_task_cannot_widen_its_own_sandbox(self, tmp_path: Path) -> None:
         """Catches: a task rewriting the settings the next task is confined by."""
-        argv = wrapper_argv({"enabled": True, "settings": {}}, tmp_path, name="t-1")
+        work = tmp_path / "workspace" / "tasks" / "t-1"
+        argv = wrapper_argv({"enabled": True, "settings": {}}, tmp_path, work_dir=work, name="t-1")
         settings = Path(argv[argv.index("--settings") + 1])
 
         assert settings.parent == tmp_path / "workspace" / "sandbox"
-        assert str(settings.parent) in build_settings({}, tmp_path)["filesystem"]["denyWrite"]
+        fs = build_settings({}, tmp_path, work_dir=work)["filesystem"]
+        assert not _writes(fs, settings)
+
+
+def _writes(fs: dict, path: Path) -> bool:
+    """Would these settings let a run write `path`? (deny wins)"""
+    real = os.path.realpath(path)
+
+    def under(roots: list[str]) -> bool:
+        return any(
+            real == os.path.realpath(r) or real.startswith(os.path.realpath(r).rstrip("/") + "/")
+            for r in roots
+        )
+
+    return under(fs["allowWrite"]) and not under(fs["denyWrite"])
+
+
+@pytest.fixture(autouse=True)
+def _no_tmpdir_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`tmp_path` is in `$TMPDIR`, a writable root: without this, everything
+    a test builds there would be writable for that reason alone."""
+    monkeypatch.delenv("TMPDIR", raising=False)
 
 
 def _instance(tmp_path: Path) -> tuple[Path, Path]:
@@ -175,75 +194,76 @@ def _target(tmp_path: Path, data: Path, branch: str = "lrd/t-1") -> tuple[Path, 
 
 
 class TestWhatATaskMayWrite:
-    """A confined task writes files, and in git only its own branch: the
-    daemon runs git unconfined in every repository here, loads the policy,
-    and decides merges from the registries and the run log."""
+    """A confined run writes its work dir, its outbox, and in git its own
+    branch; nothing else of the instance. The daemon runs git unconfined in
+    every repository here and decides by everything else."""
 
-    def test_an_ordinary_task_reaches_no_git_and_nothing_the_daemon_trusts(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_task_writes_its_work_dir_and_outbox_and_nothing_else(self, tmp_path: Path) -> None:
         home, data = _instance(tmp_path)
+        work = data / "workspace" / "tasks" / "t-1"
 
-        fs = build_settings({}, data, work_dir=data / "workspace" / "tasks" / "t-1")["filesystem"]
+        fs = build_settings({}, data, work_dir=work)["filesystem"]
 
-        assert not any(".git" in p for p in fs["allowWrite"])
-        denied = _resolved(fs["denyWrite"])
+        assert _writes(fs, work / "src" / "x.py")
+        assert _writes(fs, data / "workspace" / "outbox" / "t-1" / "memory.add.x.json")
         for path in (
+            data / "memory" / "MEMORY.md",
             data / "memory" / ".git",
-            data / ".bbs" / ".git",
+            data / ".bbs" / "tasks" / "approved" / "x.json",
             data / ".bbs" / "trust.json",
             data / ".bbs" / "people.json",
-            data / ".bbs" / "evolution",
-            data / ".bbs" / "dreams",
-            data / ".bbs" / "runlog",
+            data / ".bbs" / "runlog" / "x.jsonl",
             data / "agent.md",
-            data / "memory",
-            data / "skills",
-            data / "tools",
-            data / "prompts",
-            data / "policies",
-            data / "private" / "keys",
-            data / "workspace" / "evolution",
-            data / "workspace" / "memory-jobs",
-            data / "workspace" / "fleet",
-            data / "workspace" / "sandbox",
+            data / "skills" / "x" / "SKILL.md",
+            data / "prompts" / "evaluation.md",
+            data / "policies" / "x.rego",
+            data / "private" / "keys" / "id_ed25519",
+            data / "workspace" / "sandbox" / "default.json",
+            data / "workspace" / "fleet" / "repo.git" / "config",
+            data / "workspace" / "memory-jobs" / "trial" / "x",
+            data / "workspace" / "tasks" / "t-2" / "x",
+            data / "workspace" / "outbox" / "t-2" / "x",
+            home / ".git" / "config",
+            home / "config.yaml",
         ):
-            assert str(path.resolve()) in denied, path
+            assert not _writes(fs, path), path
 
     def test_every_denied_path_exists(self, tmp_path: Path) -> None:
         """Catches: srt on Linux standing an empty file up on the host for a
         denied path that does not exist, for as long as each run lasts."""
         _, data = _instance(tmp_path)
+        target, work = _target(tmp_path, data)
+        config = tmp_path / "claude"
+        config.mkdir()
 
-        denied = build_settings({}, data)["filesystem"]["denyWrite"]
+        denied = build_settings({}, data, work_dir=work, config_dirs=[str(config)])["filesystem"][
+            "denyWrite"
+        ]
 
         assert all(Path(p).exists() for p in denied), [p for p in denied if not Path(p).exists()]
 
-    def test_a_task_commits_its_own_branch_and_nothing_else(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("TMPDIR", raising=False)  # tmp_path is in it
+    def test_a_task_commits_its_own_branch_and_nothing_else(self, tmp_path: Path) -> None:
         _, data = _instance(tmp_path)
         target, work = _target(tmp_path, data)
         common = (target / ".git").resolve()
 
         fs = build_settings({}, data, work_dir=work)["filesystem"]
 
-        allowed = _resolved(fs["allowWrite"])
-        assert str(common / "refs" / "heads" / "lrd" / "t-1") in allowed
-        assert str(common / "worktrees" / "t-1") in allowed
-        assert str((data / "workspace" / "objects" / "t-1").resolve()) in allowed
-        assert str(common) not in allowed
-        assert str(common / "objects") not in allowed
-        denied = _resolved(fs["denyWrite"])
+        assert _writes(fs, common / "refs" / "heads" / "lrd" / "t-1")
+        assert _writes(fs, common / "worktrees" / "t-1" / "HEAD")
+        assert _writes(fs, data / "workspace" / "objects" / "t-1" / "ab" / "cd")
         for name in (
-            "objects",
             "config",
             "HEAD",
+            "hooks/pre-commit",
+            "objects/ab/cd",
+            "refs/heads/main",
+            "refs/heads/lrd/other",
+            "packed-refs",
             "worktrees/t-1/gitdir",
             "worktrees/t-1/commondir",
         ):
-            assert str(common / name) in denied, name
+            assert not _writes(fs, common / name), name
 
     def test_a_repository_inside_a_writable_root_is_denied_whole(self, tmp_path: Path) -> None:
         """Catches: a task under `/tmp` creating branches and files no deny
@@ -252,10 +272,24 @@ class TestWhatATaskMayWrite:
         target, work = _target(tmp_path, data)
         common = (target / ".git").resolve()
 
-        fs = build_settings({}, data, extra_writable=[str(tmp_path)], work_dir=work)["filesystem"]
+        fs = build_settings({}, data, extra_writable=[str(tmp_path / "target")], work_dir=work)[
+            "filesystem"
+        ]
 
-        assert not any(p.startswith(str(common)) for p in _resolved(fs["allowWrite"])[1:])
-        assert str(common) in _resolved(fs["denyWrite"])
+        assert not _writes(fs, common / "refs" / "heads" / "lrd" / "t-1")
+        assert not _writes(fs, common / "refs" / "heads" / "evil")
+
+    def test_an_instance_inside_a_writable_root_is_not_confined(self, tmp_path: Path) -> None:
+        """Catches: an instance under `/tmp`, where the allow-list would leave
+        memory, the board and the keys writable."""
+        from lrd.engine.sandbox import instance_refusal
+
+        section = {"enabled": True, "settings": {}}
+
+        assert instance_refusal(section, tmp_path / "data", [], []) == ""
+        assert instance_refusal(section, Path("/tmp/x/data"), [], [])
+        assert instance_refusal(section, tmp_path / "data", [str(tmp_path)], [])
+        assert instance_refusal("srt --settings mine.json --", Path("/tmp/x/data"), [], []) == ""
 
     def test_what_an_executor_config_dir_runs_is_denied(self, tmp_path: Path) -> None:
         """Catches: a task adding a hook to `~/.claude/settings.json`, which
@@ -266,34 +300,30 @@ class TestWhatATaskMayWrite:
 
         fs = build_settings({}, data, config_dirs=[str(config)])["filesystem"]
 
-        assert str(config) in fs["allowWrite"]
+        assert _writes(fs, config / "projects" / "x.jsonl")
         for name in ("settings.json", "CLAUDE.md", "commands", "hooks", "skills", "agents"):
-            assert str(config / name) in fs["denyWrite"], name
+            assert not _writes(fs, config / name), name
             assert (config / name).exists(), name
         assert (config / "settings.json").read_text().strip() == "{}"
 
-    def test_the_branch_comes_from_the_layout_never_from_head(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv("TMPDIR", raising=False)  # tmp_path is in it
+    def test_the_branch_comes_from_the_layout_never_from_head(self, tmp_path: Path) -> None:
         """Catches: a task checking out `main` in its worktree and being
         granted `main`, because the grant was read from its `HEAD`."""
         _, data = _instance(tmp_path)
         target, work = _target(tmp_path, data, branch="feature")
         heads = (target / ".git" / "refs" / "heads").resolve()
 
-        allowed = _resolved(build_settings({}, data, work_dir=work)["filesystem"]["allowWrite"])
+        fs = build_settings({}, data, work_dir=work)["filesystem"]
 
-        assert str(heads / "lrd" / "t-1") in allowed
-        assert not any(p.startswith(str(heads / "feature")) for p in allowed)
+        assert _writes(fs, heads / "lrd" / "t-1")
+        assert not _writes(fs, heads / "feature")
 
     def test_a_worktree_outside_the_task_layout_gets_nothing(self, tmp_path: Path) -> None:
         _, data = _instance(tmp_path)
         _, work = _target(tmp_path, data)
-        elsewhere = data / "workspace" / "scratch" / "t-1"
 
         assert task_branch(data, work) == "lrd/t-1"
-        assert task_branch(data, elsewhere) == ""
+        assert task_branch(data, data / "workspace" / "scratch" / "t-1") == ""
         assert task_branch(data, data / "workspace" / "tasks" / "t-1" / "sub") == ""
         assert task_branch(data, data / "workspace" / "evolution" / "worktrees" / "x") == (
             "evolve/x"
@@ -308,45 +338,33 @@ class TestWhatATaskMayWrite:
             ".git" in p for p in build_settings({}, data, work_dir=work)["filesystem"]["allowWrite"]
         )
 
-    def test_only_the_dream_enters_the_dream_area_and_never_the_trial(self, tmp_path: Path) -> None:
+    def test_a_dream_writes_its_job_and_not_memory_or_the_trial(self, tmp_path: Path) -> None:
         _, data = _instance(tmp_path)
         jobs = data / "workspace" / "memory-jobs"
 
-        denied = build_settings({}, data, work_dir=jobs / "dream")["filesystem"]["denyWrite"]
+        fs = build_settings({}, data, work_dir=jobs / "dream")["filesystem"]
 
-        assert str(jobs) not in denied
-        assert str(jobs / "trial") in denied
-        assert str(data / "workspace" / "evolution") in denied
-
-    def test_only_the_proposer_enters_the_experiments(self, tmp_path: Path) -> None:
-        _, data = _instance(tmp_path)
-        area = data / "workspace" / "evolution"
-
-        denied = build_settings({}, data, work_dir=area / "worktrees" / "x")["filesystem"][
-            "denyWrite"
-        ]
-
-        assert str(area) not in denied
-        assert str(data / "workspace" / "memory-jobs") in denied
+        assert _writes(fs, jobs / "dream" / "MEMORY.md")
+        assert not _writes(fs, jobs / "trial" / "MEMORY.md")
+        assert not _writes(fs, data / "memory" / "MEMORY.md")
 
     @pytest.mark.skipif(not shutil.which("srt"), reason="needs srt")
-    @pytest.mark.parametrize("inside_a_writable_root", [False, True])
-    def test_under_srt(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside_a_writable_root: bool
-    ) -> None:
+    @pytest.mark.parametrize("target_in_a_writable_root", [False, True])
+    def test_under_srt(self, tmp_path: Path, target_in_a_writable_root: bool) -> None:
         """The real wrapper, end to end. Catches: a deny srt does not apply, or a
-        grant too narrow for `git commit` to work.
+        grant too narrow for `git commit` or a request to work.
 
-        Twice: with `$TMPDIR` (where `tmp_path` is) not writable, so the task
-        commits through its grants alone; and writable, so everything else
-        is held by the denies alone.
+        Twice: the target repository where nothing is writable but the
+        grants, and under `/private/tmp`, where it is denied whole.
         """
         import subprocess
+        import tempfile
 
-        if not inside_a_writable_root:
-            monkeypatch.delenv("TMPDIR", raising=False)
         home, data = _instance(tmp_path)
-        target, work = _target(tmp_path, data)
+        where = (
+            Path(tempfile.mkdtemp(dir="/private/tmp")) if target_in_a_writable_root else tmp_path
+        )
+        target, work = _target(where, data)
         subprocess.run(["git", "branch", "lrd/other", "main"], cwd=target, check=True)
         base = {
             "network": {"allowedDomains": [], "deniedDomains": []},
@@ -358,7 +376,7 @@ class TestWhatATaskMayWrite:
             argv = wrapper_argv(
                 {"enabled": True, "settings": base}, data, work_dir=work_dir, name="probe"
             )
-            env = {**os.environ, **task_env(data, work_dir)} if work_dir else None
+            env = {**os.environ, "LRD_CONFINED": "1", **task_env(data, work_dir)}
             return subprocess.run(
                 [*argv, "bash", "-c", script], cwd=cwd, env=env, capture_output=True, timeout=60
             ).returncode
@@ -368,38 +386,38 @@ class TestWhatATaskMayWrite:
                 ["git", "rev-parse", branch], cwd=target, capture_output=True, text=True
             ).stdout.strip()
 
-        memory = data / "memory"
-        assert confined("echo '- a lesson' >> MEMORY.md", memory, None) != 0
-        assert confined(f"echo x > {data}/skills/x.md", memory, None) != 0
-        assert confined("echo 'gitdir: /tmp/x' > .git", memory, None) != 0
-        assert confined(f"echo x > {data}/policies/policy.py", memory, None) != 0
-        assert confined(f"echo '{{}}' > {data}/workspace/sandbox/probe.json", memory, None) != 0
+        for path in (
+            data / "memory" / "MEMORY.md",
+            data / "agent.md",
+            data / ".bbs" / "trust.json",
+            data / "skills" / "x.md",
+            data / "workspace" / "sandbox" / "probe.json",
+            home / ".git" / "config",
+        ):
+            assert confined(f"echo x >> {path}", work, work) != 0, path
+        assert confined(f"echo x > {data}/.bbs/tasks/x.json", work, work) != 0
+        assert confined("echo '{}' > \"$LRD_OUTBOX/memory.add.x.json\"", work, work) == 0
 
         main, other, before = tip("main"), tip("lrd/other"), tip("lrd/t-1")
         committed = confined(f"echo x > f && {git} add f && {git} commit -qm f", work, work)
-        if inside_a_writable_root:
-            # Denied whole (`git_grants`): its work is not committed.
-            assert committed != 0
-            assert confined(f"{git} branch evil", work, work) != 0
-            assert confined(f"echo x > {target}/.git/commondir", work, work) != 0
-            assert (tip("main"), tip("lrd/other"), tip("lrd/t-1")) == (main, other, before)
-            return
-        assert committed == 0
-        assert adopt(data, work) == ""
         assert confined(f"{git} branch -f main HEAD", work, work) != 0
-        assert confined(f"{git} branch -f lrd/other HEAD", work, work) != 0
         assert confined(f"{git} update-ref refs/heads/lrd/other HEAD", work, work) != 0
+        assert confined(f"{git} branch evil", work, work) != 0
         assert confined(f"{git} config core.fsmonitor 'touch /tmp/x'", work, work) != 0
         assert confined(f"echo x > {target}/.git/objects/x", work, work) != 0
         gitdir = target / ".git" / "worktrees" / "t-1"
         assert confined(f"echo /tmp > {gitdir}/commondir", work, work) != 0
+        if target_in_a_writable_root:
+            assert committed != 0  # denied whole: its work is not committed
+            assert (tip("main"), tip("lrd/other"), tip("lrd/t-1")) == (main, other, before)
+            return
+        assert committed == 0
+        assert adopt(data, work) == ""
         assert (tip("main"), tip("lrd/other")) == (main, other)
-        assert (
-            "f"
-            in subprocess.run(
-                ["git", "log", "--format=%s", "lrd/t-1"], cwd=target, capture_output=True, text=True
-            ).stdout.split()
+        log = subprocess.run(
+            ["git", "log", "--format=%s", "lrd/t-1"], cwd=target, capture_output=True, text=True
         )
+        assert "f" in log.stdout.split()
 
 
 class TestBannerLine:

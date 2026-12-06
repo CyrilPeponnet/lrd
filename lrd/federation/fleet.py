@@ -525,7 +525,15 @@ class Fleet:
             return {}
 
     def fetch(self) -> Result[list[Peer]]:
-        """Fetch every peer ref, then read them. Outbound only."""
+        """Fetch every peer ref, then read them. Outbound only.
+
+        In a confined run, only read them: the fleet repository is the
+        daemon's to write, and its sync keeps the refs current.
+        """
+        from lrd.core import outbox
+
+        if outbox.confined():
+            return Result.ok(self.peers() if self.repo.exists() else [])
         opened = self._ensure_repo()
         if not opened.success:
             return Result.fail(opened.error or "fleet unavailable")

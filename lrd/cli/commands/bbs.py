@@ -16,20 +16,7 @@ from lrd.cli._complete import executor_profiles, peer_ids, pending_task_ids, tas
 from lrd.cli._format import _compact_usage, _cost_cell, _format_usage, _sum_usage
 from lrd.cli.registry import arg, command, group
 from lrd.cli.ui import err, nothing, ok, warn
-
-#: Work whose claim is demonstrated rather than averaged. A **defect** is
-#: something broken — "this failure stops happening". A **gap** is something
-#: absent — "this becomes possible". They read differently and they are the
-#: same experiment: a command that fails now and passes when the work is
-#: done. Only a claim about an *average* needs the evolution canary, and
-#: most changes worth making are not that.
-#:
-#: `investigate` is deliberately not here, and the omission is the point: an
-#: investigation produces a finding rather than a change, so there is nothing
-#: to demonstrate and nothing to gate. What bounds it instead is a budget —
-#: `max_open_investigations` — because a verdict that costs nothing to file
-#: is the one a judge will reach for every time if it is allowed to.
-REPRODUCED_KINDS = ("defect", "gap")
+from lrd.federation.queue import REPRODUCED_KINDS
 
 group("bbs", help="Bulletin Board System federation")
 group("bbs connector", help="Manage BBS connectors")
@@ -459,6 +446,11 @@ def cmd_bbs_submit(args: argparse.Namespace) -> int:
             return 1
         ok(f"reproduced: the gate fails as it should.\n  {output.strip()[-200:]}")
 
+    from lrd.core import outbox
+
+    if outbox.confined():
+        return _submit_from_a_run(args, data_path, target_path)
+
     result = bbs.submit_task(
         target_bbs_path=target_path,
         goal=args.goal,
@@ -487,6 +479,43 @@ def cmd_bbs_submit(args: argparse.Namespace) -> int:
     print(f"Task submitted: {task.task_id if task else 'unknown'}")
     print(f"  Target: {target_path}")
     print(f"  Goal: {args.goal[:60]}...")
+    return 0
+
+
+def _submit_from_a_run(args: argparse.Namespace, data_path: Path, target: Path) -> int:
+    """A confined run cannot write the board: the daemon files the task, on
+    this instance's own board only, after its own checks (a `defect` or
+    `gap` must still reproduce)."""
+    import os
+
+    from lrd.core import outbox
+
+    if os.path.realpath(target) != os.path.realpath(data_path):
+        err("A run files work on its own instance's board only.")
+        return 1
+
+    def split(value: str | None) -> list[str]:
+        return [v.strip() for v in (value or "").split(",") if v.strip()]
+
+    queued = outbox.put(
+        "bbs.submit",
+        {
+            "goal": args.goal,
+            "context": getattr(args, "context", "") or "",
+            "priority": getattr(args, "priority", "normal") or "normal",
+            "verifier": getattr(args, "verifier", "") or "",
+            "kind": getattr(args, "kind", "") or "",
+            "executor": getattr(args, "executor", "") or "",
+            "compete": split(getattr(args, "compete", None)),
+            "needs": split(getattr(args, "needs", None)),
+            "repro_cwd": str(Path(getattr(args, "repro_cwd", None) or ".").resolve()),
+        },
+    )
+    if not queued.success:
+        err(queued.error or "could not ask the daemon")
+        return 1
+    ok("Queued: the daemon files it on this board after its own checks.")
+    print("  It waits for a person's approval, as work a run asks for always does.")
     return 0
 
 

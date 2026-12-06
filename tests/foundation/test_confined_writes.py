@@ -1,7 +1,7 @@
-"""A confined run writes files and its own branch; the daemon does the rest.
+"""A confined run writes its work dir and its own branch; the daemon does the rest.
 
-The sandbox denies memory and every git directory the daemon trusts
-(`engine/sandbox.py`), because the daemon runs git unconfined in each of them.
+Nothing else of the instance is writable to it (`engine/sandbox.py`): the
+daemon runs git unconfined in its repositories and decides by its files.
 So a confined `lrd memory add` is a request the daemon records, a dream's
 worktree is committed by the daemon before admission, a task's objects are
 taken in by the daemon and checked, and the daemon's git is pinned to the
@@ -34,13 +34,25 @@ def data(lrd_workspace: Path) -> Path:
 
 
 class TestMemoryUnderConfinement:
-    def test_a_confined_add_is_recorded_by_the_daemon(
-        self, data: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.fixture
+    def confined(self, data: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """A confined run's environment, with its outbox."""
+        from lrd.core import outbox
+
+        box = outbox.for_work_dir(data, data / "workspace" / "tasks" / "t-1")
+        box.mkdir(parents=True)
+        monkeypatch.setenv("LRD_CONFINED", "1")
+        monkeypatch.setenv(outbox.ENV, str(box))
+        return box
+
+    def test_a_confined_add_is_a_request_the_daemon_records(
+        self, data: Path, confined: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Catches: `lrd memory add` failing inside the sandbox (memory is
         not writable there), or its lesson never reaching memory."""
+        from lrd.core import outbox
+
         before = len(_log(data / "memory"))
-        monkeypatch.setenv("LRD_CONFINED", "1")
 
         added = memory.add_entry(
             data, "Staging lives on db-2", file="world/staging", source="task:t"
@@ -51,31 +63,60 @@ class TestMemoryUnderConfinement:
         assert not (data / "memory" / "world" / "staging.md").exists()  # asked, not written
 
         monkeypatch.delenv("LRD_CONFINED")
-        committed = memory.commit_pending(data)
+        requests = outbox.drain(confined)
+        assert [kind for kind, _ in requests] == ["memory.add"]
+        assert memory.record_request(data, requests[0][1], "t-1").success
 
-        assert committed.success
+        written = (data / "memory" / "world" / "staging.md").read_text()
+        assert "db-2" in written and "[source: task:t-1;" in written
         assert len(_log(data / "memory")) == before + 1
-        assert "db-2" in (data / "memory" / "world" / "staging.md").read_text()
-        assert "[source: task:t;" in (data / "memory" / "world" / "staging.md").read_text()
-        assert not any(memory.spool_dir(data).iterdir())
-        assert memory.commit_pending(data).value == ""  # nothing left
 
-    def test_a_request_gets_the_checks_a_typed_one_does(
+    def test_without_an_outbox_it_says_so(
         self, data: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Catches: the spool as a way past `add_entry`: a file outside memory's
-        areas, a duplicate, or something that is not a request at all."""
         monkeypatch.setenv("LRD_CONFINED", "1")
-        assert memory.add_entry(data, "Deploys need the VPN up first!", "procedures/deploy").success
-        monkeypatch.delenv("LRD_CONFINED")
-        spool = memory.spool_dir(data)
-        (spool / "planted.json").write_text('{"text": "x", "file": "../../agent"}')
-        (spool / "junk.json").write_text("not json")
-        (spool / "list.json").write_text("[1]")
+        monkeypatch.delenv("LRD_OUTBOX", raising=False)
 
-        assert memory.apply_spool(data) == 1  # the duplicate, as `seen: 2`
-        assert not any(spool.iterdir())
-        assert (data / "memory" / "procedures" / "deploy.md").read_text().count("VPN") == 1
+        added = memory.add_entry(data, "A fact", file="world/x")
+
+        assert not added.success and "outbox" in (added.error or "")
+
+    def test_a_request_gets_the_checks_a_typed_one_does(self, data: Path, tmp_path: Path) -> None:
+        """Catches: the daemon appending, unconfined, wherever a request's
+        `file` points: a prompt override past the evolution gate, or a shell
+        rc file through a planted link."""
+        rc = tmp_path / "rc"
+        rc.write_text("# rc\n")
+        (data / "workspace" / "rc.md").symlink_to(rc)
+        for file in (
+            "procedures/../../prompts/evaluation",
+            "procedures/../../workspace/rc",
+            "/etc/x",
+            "world/./x",
+            "agent",
+        ):
+            assert not memory.record_request(
+                data, {"text": "$(touch x)", "file": file}, "t"
+            ).success
+        assert not (data / "prompts" / "evaluation.md").exists()
+        assert rc.read_text() == "# rc\n"
+        assert not memory.record_request(data, {"text": "x" * 2000, "file": "world/x"}, "t").success
+
+    def test_the_source_is_the_task_the_daemon_knows(self, data: Path) -> None:
+        recorded = memory.record_request(
+            data, {"text": "Builds run on ci-3", "file": "world/ci", "source": "operator"}, "t-9"
+        )
+
+        assert recorded.success
+        assert "[source: task:t-9;" in (data / "memory" / "world" / "ci.md").read_text()
+
+    def test_a_link_inside_memory_is_not_written_through(self, data: Path, tmp_path: Path) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (data / "memory" / "world").symlink_to(elsewhere)
+
+        assert not memory.add_entry(data, "A fact", file="world/x").success
+        assert not any(elsewhere.iterdir())
 
     def test_a_confined_run_cannot_remove(
         self, data: Path, monkeypatch: pytest.MonkeyPatch
@@ -92,78 +133,6 @@ class TestMemoryUnderConfinement:
         assert CONFINED not in executor.subprocess_env()
         executor.sandbox = ["srt", "--settings", "x", "--"]
         assert executor.subprocess_env()[CONFINED] == "1"
-
-    def test_a_request_names_a_memory_file_and_nothing_else(
-        self, data: Path, tmp_path: Path
-    ) -> None:
-        """Catches: the daemon appending, unconfined, wherever a request's
-        `file` points: a prompt override past the evolution gate, or a shell
-        rc file through a planted link."""
-        rc = tmp_path / "rc"
-        rc.write_text("# rc\n")
-        (data / "workspace" / "rc.md").symlink_to(rc)
-        spool = memory.spool_dir(data)
-        spool.mkdir(parents=True, exist_ok=True)
-        for i, file in enumerate(
-            (
-                "procedures/../../prompts/evaluation",
-                "procedures/../../workspace/rc",
-                "/etc/x",
-                "world/./x",
-            )
-        ):
-            (spool / f"{i}.json").write_text(f'{{"text": "$(touch x)", "file": "{file}"}}')
-
-        assert memory.apply_spool(data) == 0
-        assert not (data / "prompts" / "evaluation.md").exists()
-        assert rc.read_text() == "# rc\n"
-
-    def test_a_link_inside_memory_is_not_written_through(self, data: Path, tmp_path: Path) -> None:
-        elsewhere = tmp_path / "elsewhere"
-        elsewhere.mkdir()
-        (data / "memory" / "world").symlink_to(elsewhere)
-
-        assert not memory.add_entry(data, "A fact", file="world/x").success
-        assert not any(elsewhere.iterdir())
-
-    def test_a_request_s_source_is_a_task_s(self, data: Path) -> None:
-        spool = memory.spool_dir(data)
-        spool.mkdir(parents=True, exist_ok=True)
-        (spool / "a.json").write_text(
-            '{"text": "Builds run on ci-3", "file": "world/ci", "source": "operator"}'
-        )
-
-        assert memory.apply_spool(data) == 1
-        assert "[source: task:unknown;" in (data / "memory" / "world" / "ci.md").read_text()
-
-    def test_a_spool_turned_into_a_link_deletes_nothing(self, data: Path, tmp_path: Path) -> None:
-        """Catches: the daemon unlinking every file in whatever directory the
-        spool was pointed at (the identity keys, in the review)."""
-        keys = tmp_path / "keys"
-        keys.mkdir()
-        (keys / "id_ed25519").write_text("secret")
-        spool = memory.spool_dir(data)
-        if spool.exists():
-            spool.rmdir()
-        spool.symlink_to(keys)
-
-        assert memory.apply_spool(data) == 0
-        assert (keys / "id_ed25519").read_text() == "secret"
-        assert not spool.exists()
-
-    def test_a_fifo_in_the_spool_does_not_hang_the_daemon(self, data: Path) -> None:
-        import os
-
-        spool = memory.spool_dir(data)
-        spool.mkdir(parents=True, exist_ok=True)
-        os.mkfifo(spool / "a.json")
-        (spool / "b").mkdir()
-        (data / "kept").write_text('{"text": "x"}')
-        (spool / "c.json").symlink_to(data / "kept")
-
-        assert memory.apply_spool(data) == 0
-        assert not any(spool.iterdir())
-        assert (data / "kept").exists()
 
 
 class TestDreamsDoNotCommit:

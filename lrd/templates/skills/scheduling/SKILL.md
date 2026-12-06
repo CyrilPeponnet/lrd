@@ -48,6 +48,10 @@ lrd bbs tasks reject <task-id> --reason "duplicate of task-..."
 lrd bbs results
 ```
 
+Approving and rejecting are a person's. Inside a sandboxed run the board is
+not writable: `bbs submit` is filed by the daemon after the run's turn, and
+waits for a person's approval like all work a run asks for.
+
 Tasks from a `DELEGATED` submitter are approved automatically; everything else
 waits for a human. `lrd bbs trust add <agent-id> <fingerprint> --level delegated`
 grants that.

@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 try:
     import fcntl
@@ -448,107 +449,49 @@ CONFINED = "LRD_CONFINED"
 SPOOL_LIMIT = 1000
 
 
-def spool_dir(data_path: str | Path) -> Path:
-    return Path(data_path) / "workspace" / "memory-spool"
-
-
-def _spool(
-    data_path: str | Path, text: str, file: str, source: str, pin: bool, force: bool
-) -> Result[Entry]:
-    """A confined run's `lrd memory add`: a request, applied by the daemon.
+def _spool(text: str, file: str, source: str, pin: bool, force: bool) -> Result[Entry]:
+    """A confined run's `lrd memory add`: a request, recorded by the daemon.
 
     Memory is not writable inside the sandbox: a run that could edit it could
     drop a pinned entry or write anything at all, past the checks a dream must
     pass. What it may do is ask for one entry, which the daemon records with
-    `add_entry`'s own checks (`apply_spool`).
+    `add_entry`'s own checks, under the task that asked (`record_request`).
     """
-    import json
-    import uuid
+    from lrd.core import outbox
 
     if len(text) > SPOOL_LIMIT:
         return Result.fail(f"an entry is one line; this is {len(text)} characters")
-    directory = spool_dir(data_path)
-    directory.mkdir(parents=True, exist_ok=True)
-    request = {"text": text, "file": file, "source": source, "pin": pin, "force": force}
-    (directory / f"{uuid.uuid4().hex}.json").write_text(json.dumps(request))
+    queued = outbox.put("memory.add", {"text": text, "file": file, "pin": pin, "force": force})
+    if not queued.success:
+        return Result.fail(queued.error or "could not ask the daemon")
     entry = Entry(text=text, file=file, sources=[source], meta={"added": today(), "spooled": "true"})
     if pin:
         entry.meta["pin"] = "true"
     return Result.ok(entry)
 
 
-def apply_spool(data_path: str | Path) -> int:
-    """Record what confined runs asked for (`_spool`); how many were recorded.
+def record_request(data_path: str | Path, request: dict[str, Any], task_id: str) -> Result[Entry]:
+    """Record a confined run's `memory add` (`_spool`) for `task_id`.
 
-    Each request goes through `add_entry` as if typed here: its name, area,
-    budget and duplicate check apply, and its source is a task's whatever
-    the request says. Anything else is dropped.
-
-    The spool is the task's to write, so nothing in it is followed: not the
-    directory if it became a link (a run that pointed it at the keys would
-    have the daemon delete them), not a request that is a link or a FIFO.
+    Through `add_entry` as if typed here: its name, area, budget and
+    duplicate check apply. The source is the task the daemon knows wrote the
+    request, never one the request names.
     """
-    import json
-    import stat
-
-    directory = spool_dir(data_path)
-    try:
-        folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return 0
-    except OSError:
-        if directory.is_symlink():
-            directory.unlink()  # the link, never what it points at
-        return 0
-    requests = []
-    try:
-        for name in sorted(os.listdir(folder)):  # noqa: PTH208 (by descriptor)
-            raw = None
-            try:
-                handle = os.open(
-                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder
-                )
-                try:
-                    info = os.fstat(handle)
-                    if stat.S_ISREG(info.st_mode) and info.st_size <= 4 * SPOOL_LIMIT:
-                        raw = json.loads(os.read(handle, 4 * SPOOL_LIMIT + 1))
-                finally:
-                    os.close(handle)
-            except (OSError, ValueError):
-                raw = None
-            try:
-                os.unlink(name, dir_fd=folder)
-            except (IsADirectoryError, PermissionError):
-                import shutil
-
-                shutil.rmtree(name, dir_fd=folder, ignore_errors=True)
-            except OSError:
-                pass
-            if isinstance(raw, dict) and name.endswith(".json"):
-                requests.append(raw)
-    finally:
-        os.close(folder)
-    recorded = 0
-    for raw in requests:
-        text, source = str(raw.get("text", "")), str(raw.get("source", ""))
-        if len(text) > SPOOL_LIMIT:
-            continue
-        added = add_entry(
-            data_path,
-            text,
-            file=str(raw.get("file", INDEX)),
-            source=source if source.startswith("task:") else "task:unknown",
-            pin=raw.get("pin") is True,
-            force=raw.get("force") is True,
-        )
-        recorded += added.success
-    return recorded
+    text = str(request.get("text", ""))
+    if len(text) > SPOOL_LIMIT:
+        return Result.fail("too long")
+    return add_entry(
+        data_path,
+        text,
+        file=str(request.get("file", INDEX)),
+        source=f"task:{task_id}",
+        pin=request.get("pin") is True,
+        force=request.get("force") is True,
+    )
 
 
 def commit_pending(data_path: str | Path) -> Result[str]:
-    """Record what confined runs asked for, then commit anything left
-    uncommitted in memory. `ok("")` if nothing was."""
-    apply_spool(data_path)
+    """Commit anything left uncommitted in memory. `ok("")` if nothing was."""
     with memory_writer(data_path):
         return _commit_dirty(data_path)
 
@@ -621,7 +564,7 @@ def add_entry(
     if not _FILE_NAME.fullmatch(file):
         return Result.fail(f"{file}: a memory file is named <area>/<topic>, in letters and digits")
     if os.environ.get(CONFINED):
-        return _spool(data_path, text, file, source, pin, force)
+        return _spool(text, file, source, pin, force)
     base = ensure_repo(data_path)
     with memory_writer(data_path):
         duplicate = None if force else find_duplicate(data_path, text)

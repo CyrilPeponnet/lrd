@@ -27,7 +27,8 @@ lessons; it is one unreported defect.
 **A repair task's verifier must fail before the fix.** That is the whole gate.
 `lrd bbs submit --kind defect` runs it at filing time and refuses the task if
 it passes, because a gate that already passes proves nothing and nothing
-downstream can tell the difference afterwards.
+downstream can tell the difference afterwards. From a sandboxed run the daemon
+files it, and runs the reproduction again itself before it does.
 
 You do not need an A/B, a sample size or a baseline. A repair makes one
 falsifiable claim — *this specific failure no longer happens* — and one

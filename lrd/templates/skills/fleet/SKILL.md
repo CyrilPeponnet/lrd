@@ -49,6 +49,9 @@ lrd fleet send --peer registry --verifier "test -f report.md" --kind report \
   "Produce report.md listing every model the stack serves."
 ```
 
+Inside a sandboxed run, `send` queues the work and the daemon sends it as
+this instance within seconds, to a verified peer only.
+
 ## After you have asked, stop
 
 You do not have to wait, and you must not write a polling loop. Once the work

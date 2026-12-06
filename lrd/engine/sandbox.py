@@ -6,24 +6,24 @@ whole of its surface is available and nothing here has to keep up with it —
 the runtime refuses to start on a config it cannot apply, and its complaint
 is better than any this module could invent.
 
-What is added is what only LRD knows:
+What is added is what only LRD knows, as an allow-list:
 
-- **Writable**: the data directory, temp dirs and each profile's executor
-  config directory. pi takes a lock inside `PI_CODING_AGENT_DIR` and Claude
-  Code insists on `/tmp/claude-<uid>`; denied either, the executor dies at
-  startup with no output, which reads exactly like a confined executor doing
-  as it was told.
-- **One branch, per task**: a task working in a worktree of a repository may
-  commit its own branch there and nothing else (`git_grants`).
-- **Never writable** (`protected`): whatever the daemon trusts or executes.
-  The daemon runs git unconfined in this data directory's repositories,
-  loads the policy, reads the registries and the run log to decide what
-  merges, and signs as the identity key. A task that could write those would
-  act outside its confinement through the daemon.
+- **The run's own**: its work directory, and its outbox
+  (`workspace/outbox/<work dir>`, `core.outbox`), where it leaves what it
+  asks the daemon to do: a lesson, a task, a message to a peer.
+- **One branch**: in a worktree of a repository the daemon trusts, the
+  task's own branch and an object directory of its own (`git_grants`).
+- **Temp dirs and each executor's config directory.** pi takes a lock
+  inside `PI_CODING_AGENT_DIR` and Claude Code writes its sessions under
+  `~/.claude`; denied either, the executor dies at startup with no output,
+  which reads exactly like a confined executor doing as it was told. Less
+  what in them the operator's own sessions run (`config_denied`).
 
-Every denied path exists before the settings are written: on Linux, srt
-stands an empty file up on the host for a denied path that does not exist,
-for as long as each run lasts, and the daemon would meet it.
+Nothing else of the instance is writable: memory, the board, the run log,
+the policy, the keys, the harness. Those the daemon executes or decides by,
+and it changes them itself, from a run's outbox or through a gate. An
+instance inside a writable root (`/tmp`) is refused (`refusal`): there, what
+is not denied would be writable.
 
 The section is a mapping, or a raw argv string/list passed through untouched
 so bubblewrap, a container or anything else still works.
@@ -38,26 +38,44 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-#: Files no task may write, and what each holds when there is none yet.
-EMPTY = {
-    ".bbs/trust.json": '{"trusted": []}\n',
-    ".bbs/people.json": '{"codes": {}, "people": {}}\n',
-}
 
-#: What every later run is built from. A run that edited them in place would
-#: change the harness past the evolution gate and memory past the dream's.
-HARNESS = ("memory", "skills", "tools", "prompts")
-
-#: The daemon's own areas of the workspace. Entered only by the task whose
-#: work directory is inside one.
-DAEMON_AREAS = ("evolution", "memory-jobs", "fleet", "sandbox")
-
-
-def _writables(data_path: Path, extra: list[str] | None) -> list[str]:
-    paths = [str(data_path), *(extra or []), "/tmp", "/private/tmp"]
+def _roots(extra: list[str] | None) -> list[str]:
+    """Writable roots that are not the run's own: temp dirs, config dirs."""
+    paths = [*(extra or []), "/tmp", "/private/tmp"]
     if tmpdir := os.environ.get("TMPDIR"):
         paths.append(tmpdir)
     return [str(Path(p).expanduser()) for p in paths if str(p).strip()]
+
+
+def refusal(data_path: Path, writable: list[str]) -> str:
+    """Why this instance cannot be confined, or "".
+
+    Its data directory inside a writable root would be writable whole:
+    memory, the board, the keys, everything the allow-list leaves out.
+    """
+    if _inside(Path(data_path), writable):
+        return (
+            f"{data_path} is inside a directory every run may write"
+            f" ({', '.join(writable)}); move the instance, or run it unconfined"
+        )
+    return ""
+
+
+def instance_refusal(
+    section: Any, data_path: Path, extra: list[str], config_dirs: list[str]
+) -> str:
+    """`refusal` for a `daemon.sandbox` section LRD renders, or "".
+
+    A raw argv or a settings file of the operator's own is not LRD's to
+    read: what it makes writable is the operator's call.
+    """
+    if not isinstance(section, dict) or not section.get("enabled", True):
+        return ""
+    settings = section.get("settings")
+    if isinstance(settings, str):
+        return ""
+    user = ((settings or {}).get("filesystem") or {}).get("allowWrite") or []
+    return refusal(Path(data_path), [*_roots([*extra, *config_dirs]), *map(str, user)])
 
 
 @dataclass(frozen=True)
@@ -145,14 +163,18 @@ def git_grants(
 
 
 def task_env(data_path: Path, work_dir: Path | None) -> dict[str, str]:
-    """The environment a confined task's git needs to write its objects."""
-    found = task_git(data_path, work_dir)
-    if found is None:
+    """What a confined run's environment adds: its outbox, and where its git
+    writes its objects."""
+    from lrd.core import outbox
+
+    if work_dir is None:
         return {}
-    return {
-        "GIT_OBJECT_DIRECTORY": str(found.objects),
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(found.repo.common / "objects"),
-    }
+    env = {outbox.ENV: str(outbox.for_work_dir(data_path, work_dir))}
+    found = task_git(data_path, work_dir)
+    if found is not None:
+        env["GIT_OBJECT_DIRECTORY"] = str(found.objects)
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(found.repo.common / "objects")
+    return env
 
 
 def adopt(data_path: Path, work_dir: Path) -> str:
@@ -164,57 +186,6 @@ def adopt(data_path: Path, work_dir: Path) -> str:
     if found is None:
         return ""
     return git.adopt_objects(work_dir, found.objects, found.branch)
-
-
-def protected(
-    data_path: Path, work_dir: Path | None = None, writable: list[str] | None = None
-) -> list[str]:
-    """Paths in the data directory no task may write, created if missing.
-
-    - git: every repository link and git directory here, and `objects/info`
-      of any repository a task commits to;
-    - authority: trust, people, the identity keys;
-    - what the daemon executes or decides on: the policy, `agent.md`, the
-      experiment and dream registries, the run log;
-    - the harness every later run is given (`HARNESS`), and memory: these
-      change through a gate (an experiment, a dream) or the spool
-      (`memory._spool`), never by a run writing them in place;
-    - the confinement itself (`workspace/sandbox/`);
-    - the daemon's work areas, except the one this task works in, and in
-      that one the dream on trial.
-    """
-    data = Path(data_path)
-    workspace = data / "workspace"
-    dirs = [
-        *(data / name for name in HARNESS),
-        data / "policies",
-        data / "private" / "keys",
-        data / ".bbs" / "evolution",
-        data / ".bbs" / "dreams",
-        data / ".bbs" / "runlog",
-    ]
-    own = _area(workspace, work_dir)
-    dirs += [workspace / area for area in DAEMON_AREAS if area != own]
-    if own == "memory-jobs":
-        dirs.append(workspace / "memory-jobs" / "trial")
-    for directory in dirs:
-        directory.mkdir(parents=True, exist_ok=True)
-    for file, empty in EMPTY.items():
-        if not (data / file).exists():
-            (data / file).parent.mkdir(parents=True, exist_ok=True)
-            (data / file).write_text(empty)
-    denied = [str(p) for p in dirs] + [str(data / file) for file in EMPTY]
-    # Only what exists: a placeholder `.git` would turn its directory into a
-    # nested repository for the daemon's git. One planted where none exists
-    # (`data/.git`) is never trusted: `core.git.locate` refuses it and
-    # `instance_repo.enclosing` searches above the data directory.
-    denied += [
-        str(path)
-        for path in (data / "agent.md", data / "memory" / ".git", data / ".bbs" / ".git")
-        if path.exists()
-    ]
-    denied += _repositories(data_path, work_dir, writable)
-    return denied
 
 
 #: In an executor's own configuration directory, which it must be able to
@@ -260,21 +231,6 @@ def config_denied(config_dirs: list[str] | None) -> list[str]:
     return denied
 
 
-#: In the repository a task commits to, what reaches past its own branch.
-CONTROL = (
-    "config",
-    "hooks",
-    "info",
-    "HEAD",
-    "index",
-    "packed-refs",
-    "refs/tags",
-    "refs/remotes",
-    "refs/replace",
-    "refs/lrd",
-)
-
-
 def _inside(path: Path, roots: list[str]) -> bool:
     real = os.path.realpath(path)
     return any(
@@ -283,63 +239,25 @@ def _inside(path: Path, roots: list[str]) -> bool:
     )
 
 
-def _repositories(
-    data_path: Path, work_dir: Path | None, writable: list[str] | None = None
-) -> list[str]:
-    """Every repository the daemon trusts, denied, but for one task branch.
+def _repositories(data_path: Path, work_dir: Path | None, roots: list[str]) -> list[str]:
+    """What a grant or a writable root would otherwise reach in git.
 
-    Denied outright rather than merely left out of `allowWrite`: an
-    instance under `/tmp` or `$TMPDIR` sits inside a writable root. In the
-    repository the task commits to, everything but its grant that exists:
-    the control files, the object store, every other branch and worktree,
-    and its own worktree's links back (`gitdir`, `commondir`), which the
-    daemon checks and git follows.
+    Every repository the daemon trusts but the task's own, outright: one
+    inside a writable root (a target under `/tmp`) would be writable whole.
+    In the task's own, its worktree's links back (`gitdir`, `commondir`),
+    which sit in the git directory it is granted and which the daemon
+    checks and git follows.
     """
     from lrd.core import git
 
     found = task_git(data_path, work_dir)
-    if found is not None and _inside(found.repo.common, writable or []):
+    if found is not None and _inside(found.repo.common, roots):
         found = None
     own = os.path.realpath(found.repo.common) if found else ""
-    denied: list[str] = []
-    for trusted in git.trusted():
-        common = Path(trusted)
-        if not common.exists():
-            continue
-        if trusted != own or found is None:
-            denied.append(str(common))
-            continue
-        denied += [str(common / name) for name in CONTROL if (common / name).exists()]
-        denied.append(str(common / "objects"))
-        space, _, leaf = found.branch.partition("/")
-        heads = common / "refs" / "heads"
-        if heads.is_dir():
-            denied += [str(ref) for ref in heads.iterdir() if ref.name != space]
-        if (heads / space).is_dir():
-            denied += [
-                str(ref)
-                for ref in (heads / space).iterdir()
-                if ref.name not in (leaf, f"{leaf}.lock")
-            ]
-        worktrees = common / "worktrees"
-        if worktrees.is_dir():
-            denied += [
-                str(other)
-                for other in worktrees.iterdir()
-                if os.path.realpath(other) != os.path.realpath(found.repo.gitdir)
-            ]
+    denied = [t for t in git.trusted() if Path(t).exists() and t != own]
+    if found is not None:
         denied += [str(found.repo.gitdir / "gitdir"), str(found.repo.gitdir / "commondir")]
     return denied
-
-
-def _area(workspace: Path, work_dir: Path | None) -> str:
-    if work_dir is None:
-        return ""
-    try:
-        relative = Path(work_dir).absolute().relative_to(workspace.absolute())
-    except ValueError:
-        return ""
-    return relative.parts[0] if relative.parts else ""
 
 
 def build_settings(
@@ -350,24 +268,27 @@ def build_settings(
     config_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
     """The runtime's settings as written, plus the paths only LRD knows."""
+    from lrd.core import outbox
+
     # A copy, and a yaml value the runtime could not read fails here rather
     # than as an unexplained refusal from the wrapper.
     rendered: dict[str, Any] = json.loads(json.dumps(settings))
     filesystem = rendered.setdefault("filesystem", {})
-    writable = [
-        *_writables(data_path, [*(extra_writable or []), *(config_dirs or [])]),
+    own: list[str] = []
+    if work_dir is not None:
+        box = outbox.for_work_dir(data_path, work_dir)
+        box.mkdir(parents=True, exist_ok=True)
+        own = [str(work_dir), str(box)]
+    roots = [
+        *_roots([*(extra_writable or []), *(config_dirs or [])]),
         *(filesystem.get("allowWrite") or []),
     ]
-    # Roots other than the data directory: a repository in one is denied
-    # whole (`git_grants`). The data directory holds none the daemon trusts
-    # (`instance_repo.enclosing` looks above it).
-    roots = [p for p in writable if os.path.realpath(p) != os.path.realpath(data_path)]
-    filesystem["allowWrite"] = [*writable, *git_grants(data_path, work_dir, roots)]
-    # denyWrite wins over allowWrite, which is what makes the data directory
-    # writable without what in it the daemon trusts.
+    filesystem["allowWrite"] = [*own, *roots, *git_grants(data_path, work_dir, roots)]
+    # denyWrite wins over allowWrite: what in a writable root a run must not
+    # reach.
     filesystem["denyWrite"] = [
         *(filesystem.get("denyWrite") or []),
-        *protected(data_path, work_dir, roots),
+        *_repositories(data_path, work_dir, roots),
         *config_denied(config_dirs),
     ]
     return rendered
@@ -384,7 +305,7 @@ def wrapper_argv(
     """Argv to prepend to an executor command, or [] for no confinement.
 
     With `work_dir`, the settings are this task's: its own branch writable
-    (`git_grants`) and its own daemon area entered. Written to
+    (`git_grants`) and its own outbox. Written to
     `workspace/sandbox/<name>.json`, which no task may write.
     """
     if not section:

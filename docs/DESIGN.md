@@ -241,9 +241,19 @@ function in `federation/commands.py`, and the surfaces add no rules of their own
 
 By default the executor runs with the user's full rights. `daemon.sandbox` wraps
 every executor in a runtime such as `srt`, with settings passed through verbatim.
-LRD adds what only it knows: the data directory, temp dirs and each executor's
-config directory to `allowWrite`, and to `denyWrite` everything through which a
-task could act outside its confinement by way of the daemon.
+LRD adds what only it knows, as an allow-list. A run may write its work
+directory, its outbox, in git its own branch (below), temp dirs and its
+executor's config directory. Nothing else of the instance: not memory, the
+board, the run log, the policy, the keys, the harness or the daemon's work
+areas. Those the daemon executes or decides by, and a task that could write
+them would act outside its confinement through the daemon.
+
+An allow-list, because the other way round does not close. A writable data
+directory with what matters denied has to name every file the daemon trusts,
+including ones that do not exist yet (a new branch, a planted `commondir`), and
+every round of review found one more. An instance inside a writable root
+(`/tmp`, `$TMPDIR`) is refused at startup for the same reason: there, the
+allow-list would allow it all.
 
 **The daemon's git goes where LRD says, not where a work tree says.** The
 daemon and the CLI run git, unconfined, in directories a confined task wrote:
@@ -281,25 +291,14 @@ puts the worktree back on its branch and checks the branch is whole
 (`git.adopt_objects`). A task that could write the shared store could store any
 content under the name of an object `main` uses.
 
-Nothing else in git is writable to any task: every trusted repository is denied
-outright, and in the one a task commits to, so are the config, hooks, `HEAD`,
-index, packed refs, the object store, every other branch and worktree, and its
-own worktree's links back. Outright, because an instance under `/tmp` sits
-inside a writable root. For the same reason a repository inside a writable
-root other than the data directory (`/tmp`, `$TMPDIR`, an executor's config
-directory) gets no grant and is denied whole: there, what is not denied is
-writable, and no deny can name a branch or a file that does not exist yet. A
-task's work in such a repository is not committed.
-
-Also denied, because the daemon executes them or decides by them: the policy,
-`agent.md`, the identity keys, trust and people, the experiment and dream
-registries, the run log, the sandbox's own settings (a task that rewrote them
-would widen the next one), and the daemon's work areas (experiments, dream jobs,
-the fleet repo) except the one this task works in. And what every later run is
-built from: memory, `skills/`, `tools/` and `prompts/`. These change through a
-gate (an experiment, a dream), never by a run editing them in place. Every
-denied path exists before the settings are written: on Linux, srt stands an
-empty file up on the host for a denied path that does not exist.
+Nothing else in git is writable: the grant is that ref and that directory, and
+inside the granted git directory its links back (`gitdir`, `commondir`) are
+denied. A repository inside a writable root (a target under `/tmp`) gets no
+grant and is denied whole: there, what is not denied is writable, and no deny
+can name a branch that does not exist yet. A task's work in such a repository
+is not committed. Every denied path exists before the settings are written: on
+Linux, srt stands an empty file up on the host for a denied path that does not
+exist.
 
 An executor's own config directory (`~/.claude`, `CLAUDE_CONFIG_DIR`,
 `PI_CODING_AGENT_DIR`) has to be writable, or the executor dies at startup.
@@ -308,17 +307,28 @@ settings (hooks), `CLAUDE.md`/`AGENTS.md`, commands, agents, skills, hooks,
 plugins, extensions (`sandbox.config_denied`). A missing one is created empty
 first.
 
-So the daemon does the writing:
+**What a run changes, the daemon changes for it.** A run's outbox
+(`workspace/outbox/<work dir>`, `LRD_OUTBOX`, `core.outbox`) is the one place
+it writes requests. Inside the sandbox (`LRD_CONFINED`) four commands leave one
+there instead of writing:
 
-- `lrd memory add` inside the sandbox (`LRD_CONFINED` is set in a confined
-  executor's environment) leaves a request in `workspace/memory-spool/`. The
-  daemon records each one through `add_entry`, with its area, budget and
-  duplicate checks, on its 30-second snapshot and before any merge into memory
-  (`memory.apply_spool`). The spool is the task's to write, so nothing in it is
-  followed: a request names `<area>/<topic>` and nothing with `..` or a link in
-  it, its source is always a task's, and a spool that became a link, or a
-  request that is a link or a FIFO, is dropped without being read through.
-  `lrd memory remove` and `lrd skills create` refuse.
+| Command | The daemon (`orchestration/outbox.py`) |
+| --- | --- |
+| `lrd memory add` | records it through `add_entry`: name, area, budget, duplicates |
+| `lrd bbs submit` | files it on this board only, pending a person; a `defect`/`gap` must reproduce again, confined |
+| `lrd fleet send` | sends it as itself, under the task's id, to a verified peer; never `env:` work |
+| `lrd fleet adopt` | adopts the procedure from the peer's own published tree |
+
+The task is known from the outbox the request came out of, never from what it
+says, so a lesson's source is the task that asked. Requests are done every tick
+while the run lasts (one may be waiting on a peer's answer) and once more as it
+ends, before its result is read, so delegated work parks the task. An outbox
+that belongs to no running task is emptied unread. Nothing in an outbox is
+followed: a request that is a link, a FIFO or a directory is dropped, and so is
+an outbox turned into a link. Everything else that changes the instance
+(`approve`, `evolution merge`, `skills create`, `memory remove`, connectors,
+the vault) fails in a run, because it would have to write what the run cannot.
+
 - A dream edits its worktree and never commits. The daemon checks that the
   worktree is still on the dream's branch, then commits it with the dream's
   final answer as the message, before admission.
@@ -335,10 +345,9 @@ may carry, are rendered in a Jinja sandbox, and a policy is evaluated without
 the builtins that reach the network or the daemon's environment (`http.send`,
 `net.lookup_ip_addr`, `opa.runtime`).
 
-What confinement does not cover: a task may write another task's work directory
-and the board (both content, which the daemon never executes), a process it
-detached from its group (`setsid`) outlives the run, and it signs as
-the instance, since it reads the identity key to sign its commits.
+What confinement does not cover: a process a run detached from its group
+(`setsid`) outlives the run, and a run signs as the instance, since it reads the
+identity key to sign its commits. With network access it could take the key.
 
 Reads are allowed everywhere until denied. Instances that share a host can
 therefore read each other's memory unless each one's `denyRead` names the others,

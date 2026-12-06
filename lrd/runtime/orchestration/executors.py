@@ -84,6 +84,10 @@ class ExecutorsMixin:
         """
         from lrd.engine.sandbox import wrapper_argv
 
+        # Before the settings make its outbox: a tick that found an outbox
+        # nobody owns would remove it.
+        if self.config.sandbox:
+            self._own_outbox(work_dir, task.task_id)
         argv = wrapper_argv(
             self.config.sandbox,
             self.data_path,
@@ -98,9 +102,9 @@ class ExecutorsMixin:
     def _confine_git(
         self: AgentDaemon, executor: Executor, work_dir: Path, rejected: list[str]
     ) -> None:
-        """Give a confined run its own object directory, and take its objects
-        in, checked, as it ends (`sandbox.task_git`). Why a branch was
-        refused goes in `rejected`."""
+        """Give a confined run its outbox and its own object directory, and
+        take its objects in, checked, as it ends (`sandbox.task_git`). Why a
+        branch was refused goes in `rejected`."""
         from lrd.engine import sandbox
 
         executor.task_env = sandbox.task_env(self.data_path, work_dir)
@@ -208,6 +212,15 @@ class ExecutorsMixin:
         argv = list(getattr(self._pool, "sandbox", []) or [])
         if not argv:
             return ""
+        from lrd.engine.sandbox import instance_refusal
+
+        if why := instance_refusal(
+            self.config.sandbox,
+            self.data_path,
+            self._sandbox_writables,
+            self._sandbox_config_dirs,
+        ):
+            return f"Error: cannot confine this instance: {why}."
 
         import shlex
 

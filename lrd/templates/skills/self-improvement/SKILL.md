@@ -65,7 +65,7 @@ lrd evolution kill <name> --reason "..."
 ```
 
 `merge` and `kill` are an operator's: inside a task they run only when an
-operator requested it.
+operator requested it, and never inside a sandboxed run.
 
 When a task hands you an evolution proposal, your working directory is already
 a worktree on the experiment branch. Form **one falsifiable hypothesis**, make

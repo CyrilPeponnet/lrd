@@ -51,6 +51,7 @@ from lrd.runtime.orchestration.context import ContextMixin
 from lrd.runtime.orchestration.evolution_loop import EVOLUTION_REVIEW_INTERVAL, EvolutionLoopMixin
 from lrd.runtime.orchestration.executors import ExecutorsMixin
 from lrd.runtime.orchestration.fleet import FleetMixin
+from lrd.runtime.orchestration.outbox import OutboxMixin
 from lrd.runtime.orchestration.persistence import PersistenceMixin
 from lrd.runtime.orchestration.repair import RepairMixin
 from lrd.runtime.orchestration.results import ResultsMixin
@@ -79,6 +80,7 @@ class AgentDaemon(
     ContextMixin,
     ResultsMixin,
     PersistenceMixin,
+    OutboxMixin,
 ):
     """Main daemon class for continuous agent operation.
 
@@ -154,11 +156,17 @@ class AgentDaemon(
         # The wrapper for work with no directory of its own (the judge, the
         # evaluator). A task gets one rendered for it (`_sandbox_for`): what
         # it may write in git depends on the worktree it runs in.
-        self._pool.sandbox = wrapper_argv(
-            config.sandbox,
-            self.data_path,
-            self._sandbox_writables,
-            config_dirs=self._sandbox_config_dirs,
+        # Not inside a confined run: a command there builds this daemon to
+        # read the instance, launches nothing, and may not write settings.
+        self._pool.sandbox = (
+            []
+            if os.environ.get("LRD_CONFINED")
+            else wrapper_argv(
+                config.sandbox,
+                self.data_path,
+                self._sandbox_writables,
+                config_dirs=self._sandbox_config_dirs,
+            )
         )
         self._evaluator: Evaluator | None = None
 
@@ -170,6 +178,8 @@ class AgentDaemon(
         # tasks never race on the memory repo's git index. Task execution
         # stays parallel.
         self._memory_lock = asyncio.Lock()
+        # Whose run each outbox belongs to (`orchestration/outbox.py`).
+        self._outbox_owner: dict[str, str] = {}
 
         # Same discipline for the instance (harness) repo and the evolution
         # experiment registry.
@@ -452,6 +462,7 @@ class AgentDaemon(
                     self._last_notify = time.monotonic()
                     await self._guarded("notifications", self._notify)
 
+                await self._guarded("outboxes", self._drain_outboxes)
                 await self._guarded("state snapshot", self._maybe_snapshot_state)
                 await self._guarded("instance push", self._maybe_push_instance)
 
