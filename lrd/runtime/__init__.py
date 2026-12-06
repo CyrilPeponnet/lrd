@@ -18,7 +18,6 @@ from lrd.engine import (
 
 # Daemon (the main orchestrator)
 from lrd.runtime.daemon import AgentDaemon, DaemonConfig, run_daemon
-from lrd.runtime.errors import find_similar_failures, handle_failure
 
 __all__ = [
     # Engine layer
@@ -33,6 +32,4 @@ __all__ = [
     "DaemonConfig",
     "run_daemon",
     # Errors
-    "handle_failure",
-    "find_similar_failures",
 ]
