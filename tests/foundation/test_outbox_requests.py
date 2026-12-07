@@ -126,3 +126,69 @@ class TestAnOutboxNobodyOwns:
 
         assert len(daemon._bbs.get_all_tasks()) == 1
         assert box.exists()  # still the running task's
+
+
+class TestAPeerARunMayReach:
+    """A confined run's `fleet send` leaves the instance with whatever the run could read:
+    the peer must be one an operator trusted, with the key the trust record pins."""
+
+    def _fleet(self, daemon, fingerprint: str):
+        from lrd.core.result import Result
+
+        sent: list = []
+
+        class Peer:
+            agent_id, verified, procedures = "b-02", True, {"deploy.md": "# deploy\n"}
+
+        Peer.fingerprint = fingerprint
+
+        class Fleet:
+            def peers(self):
+                return [Peer()]
+
+            def outbox(self):
+                return []
+
+            def send(self, message):
+                sent.append(message)
+                return Result.ok("sent")
+
+        daemon._fleet = Fleet()
+        return sent
+
+    def _send(self, daemon) -> None:
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "do x"})
+        asyncio.run(daemon._close_outbox(work))
+
+    def test_a_peer_nobody_trusted_is_refused(self, daemon) -> None:
+        sent = self._fleet(daemon, "SHA256:b02")
+        self._send(daemon)
+        assert sent == []
+
+    def test_a_trusted_name_with_another_key_is_refused(self, daemon) -> None:
+        from lrd.federation.bbs import TrustLevel
+
+        daemon._bbs.set_trust("b-02", "SHA256:the-real-one", TrustLevel.TRUSTED)
+        sent = self._fleet(daemon, "SHA256:an-impostor")
+        self._send(daemon)
+        assert sent == []
+
+    def test_a_trusted_peer_is_sent_to(self, daemon) -> None:
+        from lrd.federation.bbs import TrustLevel
+
+        daemon._bbs.set_trust("b-02", "SHA256:b02", TrustLevel.TRUSTED)
+        sent = self._fleet(daemon, "SHA256:b02")
+        self._send(daemon)
+        assert [m.to for m in sent] == ["b-02"]
+
+    def test_requests_past_the_limit_are_dropped(self, daemon) -> None:
+        from lrd.runtime.orchestration import outbox as handlers
+
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        for n in range(handlers.MAX_REQUESTS + 5):
+            _ask(daemon, work, "bbs.submit", {"goal": f"goal {n}"})
+        asyncio.run(daemon._close_outbox(work))
+        assert len(_events(daemon, "outbox_done")) == handlers.MAX_REQUESTS

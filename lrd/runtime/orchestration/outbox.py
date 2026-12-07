@@ -54,7 +54,11 @@ class OutboxMixin:
                 box.rmdir()
 
     async def _answer(self: AgentDaemon, box: Path, task_id: str) -> None:
-        for kind, request in await asyncio.to_thread(outbox.drain, box):
+        requests = await asyncio.to_thread(outbox.drain, box)
+        if len(requests) > MAX_REQUESTS:
+            self._audit.log("outbox_refused", task_id, kind="*", reason=f"{len(requests) - MAX_REQUESTS} over {MAX_REQUESTS}")
+            requests = requests[:MAX_REQUESTS]
+        for kind, request in requests:
             handler = _HANDLERS.get(kind)
             if handler is None:
                 self._audit.log("outbox_refused", task_id, kind=kind, reason="unknown kind")
@@ -92,8 +96,8 @@ class OutboxMixin:
         peer = next(
             (p for p in self._fleet.peers() if p.agent_id == str(request.get("peer", ""))), None
         )
-        if peer is None or not peer.verified:
-            return "no such verified peer"
+        if peer is None or not peer.verified or not self._trusts(peer):
+            return "no such verified peer this instance trusts"
         content = {Path(k).stem: v for k, v in peer.procedures.items()}.get(name)
         if content is None:
             return f"{peer.agent_id} publishes no procedure {name!r}"
@@ -123,6 +127,11 @@ class OutboxMixin:
         kind = str(request.get("kind", "") or "")
         verifier = str(request.get("verifier", "") or "")
         if kind in REPRODUCED_KINDS:
+            # Each reproduction runs up to the gate timeout, in the tick
+            spent = self._reproductions.get(task_id, 0)
+            if spent >= MAX_REPRODUCTIONS:
+                return f"--kind {kind}: {MAX_REPRODUCTIONS} reproductions per task at most"
+            self._reproductions[task_id] = spent + 1
             where = Path(str(request.get("repro_cwd") or ""))
             if not where.is_absolute() or not where.is_dir():
                 where = self.data_path / "workspace" / "tasks" / box.name
@@ -165,8 +174,8 @@ class OutboxMixin:
             return "work that needs this host's environment is never delegated"
         to = str(request.get("to", ""))
         peer = next((p for p in self._fleet.peers() if p.agent_id == to), None)
-        if peer is None or not peer.verified:
-            return f"no such verified peer: {to}"
+        if peer is None or not peer.verified or not self._trusts(peer):
+            return f"no such verified peer this instance trusts: {to}"
         message_id = self._exchange_id(task_id)
         message = FleetMessage(
             task_id=message_id,
@@ -185,6 +194,23 @@ class OutboxMixin:
         sent = await asyncio.to_thread(self._fleet.send, message)
         return "" if sent.success else sent.error or "could not send"
 
+    def _trusts(self: AgentDaemon, peer: Any) -> bool:
+        """A peer an operator trusted (`lrd bbs trust`), with the key the trust
+        record pins, not merely one whose card is consistent with its own key:
+        a confined run's message carries whatever the run could read, past the
+        sandbox's network allow-list."""
+        from lrd.federation.bbs import TrustLevel
+
+        if self._bbs is None:
+            return False
+        record = self._bbs._load_trust().get(peer.agent_id)
+        return (
+            record is not None
+            and record.level in (TrustLevel.TRUSTED, TrustLevel.DELEGATED)
+            and bool(record.fingerprint)
+            and record.fingerprint == peer.fingerprint
+        )
+
     def _exchange_id(self: AgentDaemon, task_id: str) -> str:
         """The id for a new exchange on `task_id`: the task's own id the
         first time, then `<task>~2`, `<task>~3`, … (a peer keys what it
@@ -202,6 +228,11 @@ class OutboxMixin:
             candidate = f"{task_id}~{n}"
         return candidate
 
+
+#: What one outbox is answered for at a time; the rest is dropped, said in the log.
+MAX_REQUESTS = 32
+#: `bbs submit --kind defect|gap` from one task: each runs its reproduction.
+MAX_REPRODUCTIONS = 3
 
 _HANDLERS: dict[str, Any] = {
     "memory.add": OutboxMixin._outbox_memory_add,

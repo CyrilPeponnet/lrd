@@ -28,13 +28,20 @@ lesson the hand wins.
 Items are written with Hive's frontmatter writer, not `hive.core.store.save`:
 `save` rewrites `[[ref]]` short links in an item's text into Markdown links,
 and a lesson's words must reach the prompt exactly as they were written.
+
+A dream's worktree is written by a confined run and read and written here by
+the daemon, unconfined: nothing in it is followed (`unsafe`), and every file
+written here is a new one put in place by rename, never one opened by name.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -43,7 +50,7 @@ from typing import Any
 
 from hive.core import okf
 from hive.core.frontmatter import load_node, save_node
-from hive.core.store import Node, new_handle, now, write_index, writer
+from hive.core.store import Node, new_handle, now, write_index
 
 from lrd.core import git
 
@@ -55,7 +62,11 @@ PAGE = "README"
 VIEW = ("procedures", "world", "people")
 #: LRD's fields on an item. Not Hive's `sources`: OKF owns that key and
 #: rebuilds it from `evidence` on every write.
-FILE, SOURCES, META, ORDER, LAYOUT = "lrd-file", "lrd-sources", "lrd-meta", "lrd-order", "lrd-layout"
+FILE, SOURCES, META, LAYOUT = "lrd-file", "lrd-sources", "lrd-meta", "lrd-layout"
+#: On a topic's page: its lessons' addresses, in order. On the page, not on each
+#: lesson: an order per lesson changed every later lesson when one was removed,
+#: and a dream then conflicted with any `seen` bump in that topic.
+ORDER = "lrd-order"
 _STATE = "lrd-memory-view.json"  # in the worktree's own git directory
 
 
@@ -204,6 +215,11 @@ def topics(base: Path) -> dict[str, Topic]:
         topic.layout = [str(line) for line in page.metadata.get(LAYOUT) or []]
         if topic.prose != page.content.strip():  # its page was edited in Hive
             topic.layout = _relaid(topic.layout, page.content.strip())
+    ranks: dict[str, int] = {}
+    for page in pages.values():
+        listed = page.metadata.get(ORDER)
+        for n, address in enumerate(listed if isinstance(listed, list) else []):
+            ranks.setdefault(str(address), n)
     lessons: list[tuple[str, int, str, Any]] = []
     for item in items:
         if _is_page(item) or item.metadata.get("superseded_by"):
@@ -214,8 +230,8 @@ def topics(base: Path) -> dict[str, Topic]:
         if not file or not text:
             continue
         meta = {str(k): str(v) for k, v in (item.metadata.get(META) or {}).items()}
-        order = item.metadata.get(ORDER)
-        rank = int(order) if isinstance(order, int) else 1 << 30  # added in Hive: at the end
+        written = item.metadata.get(ORDER)  # where the order was kept before it moved to the page
+        rank = ranks.get(item.address, written if isinstance(written, int) else 1 << 30)  # added in Hive: last
         lessons.append((file, rank, item.address, Entry(text=text, file=file, sources=_sources(item.metadata), meta=meta)))
     for file, _, _, entry in sorted(lessons, key=lambda t: (t[0], t[1], t[2])):
         found.setdefault(file, Topic(file)).entries.append(entry)
@@ -223,13 +239,45 @@ def topics(base: Path) -> dict[str, Topic]:
 
 
 def _plain(base: Path, path: Path) -> bool:
-    """A regular file, reached through no link: what a dream wrote is never followed."""
+    """A regular file with one name, reached through no link: what a dream wrote is never followed."""
     here = path
     while here != base:
         if here.is_symlink():
             return False
         here = here.parent
-    return path.is_file()
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def unsafe(base: Path) -> str:
+    """Why the tree at `base` must not be read or written by the daemon, or "".
+
+    Anything but directories and regular files with one name: a link, a hard
+    link to a file outside (a later write there would change memory after
+    admission), a FIFO, a device. `.git` is git's, read through the trusted
+    records (`core.git.locate`).
+    """
+    for here, dirs, names in os.walk(base, followlinks=False):
+        for name in [*dirs, *names]:
+            path = Path(here) / name
+            if Path(here) == base and name == ".git":
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            relative = path.relative_to(base).as_posix()
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                return f"{relative} is not a plain file"
+            if info.st_nlink != 1:
+                return f"{relative} is a hard link"
+        dirs[:] = [d for d in dirs if not (Path(here) == base and d == ".git")]
+    return ""
 
 
 def _view_names(base: Path) -> list[str]:
@@ -246,8 +294,24 @@ def _view_names(base: Path) -> list[str]:
 def _write_item(base: Path, address: str, metadata: dict[str, Any], content: str, title: str, description: str) -> None:
     node = Node(address=address, title=title, content=content, description=description, metadata=metadata)
     path = base / f"{address}.md"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    save_node(path, node.frontmatter(), content.rstrip() + "\n")
+    _mkdirs(base, path.parent)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".lrd-", suffix=".tmp")
+    os.close(handle)
+    try:
+        save_node(Path(temp), node.frontmatter(), content.rstrip() + "\n")
+        Path(temp).replace(path)  # replaces a link at `path`, never follows one
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _mkdirs(base: Path, folder: Path) -> None:
+    """`folder` and its parents under `base`, refusing any that is a link."""
+    here = base
+    for part in folder.relative_to(base).parts:
+        here = here / part
+        if here.is_symlink():
+            raise OSError(f"{here.relative_to(base)} is a link")
+        here.mkdir(exist_ok=True)
 
 
 def _free(base: Path, folder: str, text: str, taken: set[str]) -> str:
@@ -256,7 +320,7 @@ def _free(base: Path, folder: str, text: str, taken: set[str]) -> str:
         words = "lesson"
     stem = f"{folder}/{words}"
     address, n = stem, 2
-    while address in taken or (base / f"{address}.md").exists():
+    while address in taken or os.path.lexists(base / f"{address}.md"):
         address, n = f"{stem}-{n}", n + 1
     taken.add(address)
     return address
@@ -309,17 +373,16 @@ def sync(base: Path, message: str, trigger: str = "operator") -> str:
             page = _Item(address, {"type": "Topic", "handle": new_handle(base, address), "created": stamp, FILE: file}, "")
         else:
             folder = _folder_of(page.address)
-        if page.address not in taken or page.content.strip() != topic.prose or page.metadata.get(LAYOUT) != topic.layout:
-            page.metadata[LAYOUT] = topic.layout
-            _write_item(base, page.address, page.metadata, topic.prose, file, f"Memory: {file}")
-            taken.add(page.address)
-        for order, entry in enumerate(topic.entries):
-            fields = {FILE: file, SOURCES: list(entry.sources), META: dict(entry.meta), ORDER: order}
+        order: list[str] = []
+        for entry in topic.entries:
+            fields = {FILE: file, SOURCES: list(entry.sources), META: dict(entry.meta)}
             evidence = "; ".join(entry.sources)
             match = lessons.get((file, entry.key))
             if match:
                 item = match.pop(0)
-                if item.content.strip() != entry.text or any(item.metadata.get(k) != v for k, v in fields.items()):
+                stale = ORDER in item.metadata  # written before the order moved to the page
+                if stale or item.content.strip() != entry.text or any(item.metadata.get(k) != v for k, v in fields.items()):
+                    item.metadata.pop(ORDER, None)
                     item.metadata.update(fields)
                     if evidence:
                         item.metadata["evidence"] = evidence
@@ -338,6 +401,17 @@ def sync(base: Path, message: str, trigger: str = "operator") -> str:
                 item = _Item(address, metadata, entry.text)
                 _write_item(base, address, metadata, entry.text, entry.text[:80], entry.text[:120])
             kept.add(item.address)
+            order.append(item.address)
+        if (
+            page.address not in taken
+            or page.content.strip() != topic.prose
+            or page.metadata.get(LAYOUT) != topic.layout
+            or page.metadata.get(ORDER) != order
+        ):
+            page.metadata[LAYOUT] = topic.layout
+            page.metadata[ORDER] = order
+            _write_item(base, page.address, page.metadata, topic.prose, file, f"Memory: {file}")
+            taken.add(page.address)
     for group in lessons.values():
         for item in group:
             if item.address not in kept:
@@ -360,13 +434,21 @@ def render(base: Path) -> None:
 
 
 def _write(path: Path, text: str) -> None:
-    """Write a file so a reader sees the old text or the new one, never half of it."""
-    if path.exists() and path.read_text() == text:
+    """Write a file so a reader sees the old text or the new one, never half of it.
+
+    Through a new temporary file put in place by rename: nothing already
+    there, a link included, is ever opened for writing.
+    """
+    if path.is_file() and not path.is_symlink() and path.read_text() == text:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.tmp")
-    temp.write_text(text)
-    temp.replace(path)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".lrd-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w") as out:
+            out.write(text)
+        Path(temp).replace(path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 # --- keeping the view and the hive in step -----------------------------------
@@ -403,10 +485,17 @@ def _save_state(base: Path) -> None:
 
 @contextmanager
 def _locked(base: Path) -> Iterator[None]:
-    """LRD's memory lock (every LRD writer takes it), then Hive's (a person's `hive` commands take it)."""
+    """LRD's memory lock, which every LRD writer takes.
+
+    Not Hive's own (`hive.core.store.writer`): it lives at a predictable name
+    in the system temp directory, which every confined run can write, so a
+    run could hold it to stall memory or swap it for a link the daemon would
+    truncate. A person's `hive` command racing a daemon commit fails on
+    git's `index.lock` and is retried by hand.
+    """
     from lrd.capabilities.memory import writer_in
 
-    with writer_in(base), writer(base):
+    with writer_in(base):
         yield
 
 
@@ -428,10 +517,20 @@ def commit(base: Path, message: str, trigger: str = "operator") -> str:
 
 
 def _reconcile(base: Path, message: str, trigger: str, always: bool = False) -> str:
-    """The step both take, under the lock. Returns the commit made, or ''."""
+    """The step both take, under the lock. Returns the commit made, or ''.
+
+    Nothing at all in a tree with a link or a hard link in it (`unsafe`).
+    Every file gone at once is a view wiped (`rm -r procedures`, `git clean
+    -X`), rendered again rather than read as every lesson removed.
+    """
+    if unsafe(base):
+        return ""
     state = _load_state(base)
     then = (state or {}).get("files", {})
     disk = _on_disk(base)
+    wiped = bool(then) and not disk
+    if wiped:
+        then = {}
     edited = sorted(name for name in set(disk) | set(then) if disk.get(name) != then.get(name))
     made = ""
     if edited:
@@ -440,7 +539,7 @@ def _reconcile(base: Path, message: str, trigger: str, always: bool = False) -> 
         made = sync(base, message, trigger)
     elif always:
         made = git.commit(message, cwd=base)  # the index alone, say
-    if made or edited or state is None or state.get("head") != git.head(base):
+    if made or edited or wiped or state is None or state.get("head") != git.head(base):
         render(base)
     return made
 

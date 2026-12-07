@@ -446,6 +446,34 @@ def admit(
     return result
 
 
+def _unsafe_dream(worktree: Path) -> str:
+    """Why a dream's worktree is refused before the daemon reads it, or "".
+
+    A link, a hard link or a special file anywhere; or a file git does not
+    track that is not one of the rendered files (`procedures/`, `world/`,
+    `people/`) or top-level scratch: an ignored file is one `git clean`
+    leaves and admission never reads (a planted `.gitignore` hid one).
+    """
+    from lrd.capabilities import memory_hive
+
+    if why := memory_hive.unsafe(worktree):
+        return why
+    listed = git._run_git(
+        "status", "--porcelain", "--ignored", "--untracked-files=all", "-z", cwd=worktree, check=False
+    )
+    if listed.returncode != 0:
+        return "its status cannot be read"
+    for record in listed.stdout.split("\0"):
+        code, path = record[:2], record[3:]
+        if code not in ("??", "!!"):
+            continue
+        rendered = path.split("/", 1)[0] in memory_hive.VIEW  # only plain .md there is read
+        scratch = "/" not in path and path.endswith(".md")
+        if code == "??" or not (rendered or scratch):
+            return f"{path} is a file memory does not keep"
+    return ""
+
+
 def merge_memory_job(
     data_path: str | Path,
     job: MemoryJob,
@@ -476,6 +504,11 @@ def merge_memory_job(
     if git.get_current_branch(cwd=job.worktree) != job.branch:
         git.worktree_remove(job.worktree, cwd=base, force=True)
         return Result.fail(f"dream refused: its worktree is no longer on {job.branch}")
+    # Nothing the dream left is followed or kept out of sight: the daemon
+    # reads and writes this tree unconfined (`memory_hive.unsafe`).
+    if why := _unsafe_dream(job.worktree):
+        git.worktree_remove(job.worktree, cwd=base, force=True)
+        return Result.fail(f"dream refused: {why}")
     # What confined runs asked memory to record since the last snapshot,
     # recorded and committed first: a merge refuses to overwrite uncommitted
     # files, and the dream would be lost to it.

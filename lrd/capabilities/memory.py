@@ -194,8 +194,10 @@ def read_index(data_path: str | Path) -> str:
 
 
 def index_in(base: Path) -> str:
+    """The index's text; nothing for one that is a link (to a key, say, which
+    would then be in every prompt)."""
     path = base / INDEX
-    return path.read_text() if path.exists() else ""
+    return path.read_text() if path.is_file() and not path.is_symlink() else ""
 
 
 def is_navigation(text: str) -> bool:
@@ -464,6 +466,8 @@ def ensure_repo(data_path: str | Path) -> Path:
         memory_hive.migrate(
             base, format_memory_commit("migrate", "memory into a hive", evidence="{counts}")
         )
+    # The files are rendered, never in git: a fresh clone has only the hive
+    refresh_in(base)
     return base
 
 
@@ -634,6 +638,14 @@ def add_entry(
         return Result.fail(f"{file}: memory files live under {', '.join(AREAS)}/ or in {INDEX}")
     if not _FILE_NAME.fullmatch(file):
         return Result.fail(f"{file}: a memory file is named <area>/<topic>, in letters and digits")
+    # The words are the lesson and nothing else: a trailing `[source: operator;
+    # pin: true]` would read back as provenance it does not have, and a line
+    # opening with a link is navigation, never forgotten.
+    parsed = Entry.parse(f"- {text}")
+    if parsed is None or parsed.text != text or parsed.sources or parsed.meta:
+        return Result.fail("an entry's words cannot end in [key: value] metadata; LRD adds its own")
+    if is_navigation(text):
+        return Result.fail("an entry cannot open with a [[link]]: that line is navigation")
     if os.environ.get(CONFINED):
         return _spool(text, file, source, pin, force)
     base = ensure_repo(data_path)

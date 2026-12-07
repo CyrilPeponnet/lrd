@@ -180,6 +180,7 @@ class AgentDaemon(
         self._memory_lock = asyncio.Lock()
         # Whose run each outbox belongs to (`orchestration/outbox.py`).
         self._outbox_owner: dict[str, str] = {}
+        self._reproductions: dict[str, int] = {}  # per task, from its outbox
 
         # Same discipline for the instance (harness) repo and the evolution
         # experiment registry.

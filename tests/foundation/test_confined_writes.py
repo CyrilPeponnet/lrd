@@ -263,6 +263,28 @@ class TestATaskBranchIsTakenInChecked:
         )
         assert "evil" not in stored.stdout
 
+    def test_another_repositorys_objects_are_not_taken_in(self, data: Path, tmp_path: Path) -> None:
+        """Catches: `info/alternates` in the run's object directory, which made the
+        daemon list, pack and store another instance's objects here."""
+        from lrd.engine import sandbox
+
+        other = tmp_path / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        (other / "secret.txt").write_text("the other instance's secret\n")
+        subprocess.run(["git", "add", "secret.txt"], cwd=other, check=True)
+        secret = subprocess.run(
+            ["git", "rev-parse", ":secret.txt"], cwd=other, capture_output=True, text=True
+        ).stdout.strip()
+        target, work, env = self._task(data, tmp_path)
+        self._commit(work, env, "hello\n")
+        info = Path(env["GIT_OBJECT_DIRECTORY"]) / "info"
+        info.mkdir(exist_ok=True)
+        (info / "alternates").write_text(f"{other / '.git' / 'objects'}\n")
+
+        assert sandbox.adopt(data, work) == ""
+        found = subprocess.run(["git", "cat-file", "-e", secret], cwd=target)
+        assert found.returncode != 0
+
 
 def _trap(tmp_path: Path) -> Path:
     """A repository whose config runs a command on `git status`; returns the

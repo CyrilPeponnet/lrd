@@ -172,7 +172,16 @@ The design is `docs/DESIGN.md`, "Memory".
   Hive's `save`, which rewrites `[[ref]]` in a lesson's text. A dream may
   change the files and `MEMORY.md` only: its edits to `lessons/` are undone
   before admission, which reads the files. A confined run's reads render
-  nothing. `ensure_repo` moves a pre-hive memory into a hive once.
+  nothing. `ensure_repo` moves a pre-hive memory into a hive once, and
+  renders the files (a fresh clone has only the hive).
+- **The daemon handles a dream's worktree unconfined, so nothing in it is
+  followed**: a link, a hard link, a special file, or a file git does not
+  track outside the view refuses the dream (`maintenance._unsafe_dream`,
+  `memory_hive.unsafe`). Every file written there is a new temp file put in
+  place by rename. Never take Hive's own lock (`hive.core.store.writer`): it
+  sits at a predictable name in the temp dir, which every run can write.
+- An entry's words carry no `[key: value]` metadata and do not open with a
+  link (`add_entry`): either would forge provenance or dodge forgetting.
 - Forgetting needs usage, and usage is a `memory_used` run-log event, never a
   field in memory. A dream may remove an unpinned entry only if no run in
   `forget_after` used it.
@@ -333,7 +342,8 @@ enforcement. The daemon banner says which mode is running.
   gitdir (less its `gitdir`/`commondir` links), that one ref, and a private
   object directory (`GIT_OBJECT_DIRECTORY`); the daemon takes the objects in
   by content after the run (`executor.settle` → `git.adopt_objects`) and fails
-  the run if its branch is not whole. A repository inside a writable root gets
+  the run if its branch is not whole. A link or an `info/alternates` in that
+  directory is never followed: objects are content, never pointers. A repository inside a writable root gets
   no grant and is denied whole. Create a denied path before denying it: srt
   on Linux stands an empty file up on the host for a missing one.
 - **A run changes the instance through its outbox** (`core.outbox`,
@@ -348,7 +358,10 @@ enforcement. The daemon banner says which mode is running.
   are writable, less what the operator's own sessions load and run: settings,
   `CLAUDE.md`, commands, agents, skills, hooks, plugins (`config_denied`).
 - **Never follow what a task wrote.** The daemon reads an outbox with
-  `O_NOFOLLOW` and drops links, FIFOs and directories; memory file names are
+  `O_NOFOLLOW` and drops links, FIFOs and directories; `fleet send` and
+  `fleet adopt` from a run reach only a peer an operator trusted, with the
+  key its trust record pins (`OutboxMixin._trusts`); one outbox is answered
+  for 32 requests at a time and 3 reproductions per task; memory file names are
   `<area>/<topic>` (`memory._FILE_NAME`), never `..` or a link.
 - **The daemon's git is pinned.** `instance_repo.trust_instance` (daemon init,
   CLI start) names the repositories; `core.git._run_git` then sets `GIT_DIR`
@@ -367,9 +380,13 @@ enforcement. The daemon banner says which mode is running.
   so name every host, the model endpoint above all.
 - An executor denied its own config dir dies silently at startup. Smoke-test
   each adapter and each tool the work needs through the wrapper.
-- A confined executor gets `commit.gpgsign=false` through `GIT_CONFIG_*` in its
-  environment only (`subprocess_env`). gpg cannot spawn its agent inside the
-  sandbox. No file is changed.
+- Every executor signs commits with the instance's SSH key (`git_signing_env`,
+  through `GIT_CONFIG_*` in its environment only; no file is changed). gpg
+  cannot spawn its agent inside the sandbox, `ssh-keygen -Y sign` needs none.
+  **Never turn signing off to make a commit pass**: the agent learns the
+  workaround and repeats it (23.7% of tool calls once). srt forces its own
+  `TMPDIR` and does not create it, so the wrapper makes it first
+  (`sandbox.TMPDIR_FIRST`), or every signed commit fails.
 
 ## `lrd tui`
 

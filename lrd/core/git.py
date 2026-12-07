@@ -879,8 +879,19 @@ def adopt_objects(work_dir: str | Path, objects: Path, branch: str) -> str:
     """
     import shutil
 
+    if objects.is_symlink():
+        objects.unlink()
+        return "refused: the run's object directory is a link"
+    for here, dirs, names in os.walk(objects, followlinks=False):
+        for name in [*dirs, *names]:
+            if (Path(here) / name).is_symlink():
+                shutil.rmtree(objects, ignore_errors=True)
+                return f"refused: the run's objects hold a link ({name})"
+    # `info/alternates` would add another repository's objects to what is
+    # listed, packed and stored here: objects are content, never pointers.
+    shutil.rmtree(objects / "info", ignore_errors=True)
     if objects.is_dir() and any(objects.iterdir()):
-        private = {"GIT_OBJECT_DIRECTORY": str(objects)}
+        private = {"GIT_OBJECT_DIRECTORY": str(objects), "GIT_ALTERNATE_OBJECT_DIRECTORIES": ""}
         listed = _run_git(
             "cat-file",
             "--batch-all-objects",
