@@ -329,7 +329,15 @@ def wrapper_argv(
         _prune(target.parent)
         path = str(target)
 
-    return [*argv, "--settings", path, "--"]
+    return [*argv, "--settings", path, "--", *TMPDIR_FIRST]
+
+
+#: Run first inside the sandbox: make its `TMPDIR`. srt sets one of its own
+#: (`/tmp/claude` on macOS) whatever the caller passed and does not create
+#: it, and `git commit` signing (`ssh-keygen -Y sign`) writes its buffer
+#: there: every signed commit in a confined run failed with "could not
+#: create temporary file". `/tmp` is writable inside (`_roots`).
+TMPDIR_FIRST = ("sh", "-c", 'mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null; exec "$@"', "lrd-sandbox")
 
 
 #: A task's settings are kept this long after they were written.

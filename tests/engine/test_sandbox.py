@@ -8,7 +8,14 @@ from typing import Any
 
 import pytest
 
-from lrd.engine.sandbox import adopt, build_settings, task_branch, task_env, wrapper_argv
+from lrd.engine.sandbox import (
+    TMPDIR_FIRST,
+    adopt,
+    build_settings,
+    task_branch,
+    task_env,
+    wrapper_argv,
+)
 
 
 def _mapping(**over: Any) -> dict[str, Any]:
@@ -36,7 +43,7 @@ class TestWrapperArgv:
     def test_a_mapping_writes_settings_and_points_at_them(self, tmp_path: Path) -> None:
         argv = wrapper_argv(_mapping(), tmp_path)
 
-        assert argv[0] == "srt" and argv[-1] == "--"
+        assert argv[0] == "srt" and argv[argv.index("--") + 1 :] == list(TMPDIR_FIRST)
         written = Path(argv[argv.index("--settings") + 1])
         assert json.loads(written.read_text())["network"]["allowedDomains"] == ["llm.example.com"]
 
@@ -365,13 +372,26 @@ class TestWhatATaskMayWrite:
             "network": {"allowedDomains": [], "deniedDomains": []},
             "filesystem": {"denyRead": []},
         }
-        git = "git -c commit.gpgsign=false -c user.email=a@b -c user.name=a"
+        # Signed with an SSH key, as a run's commits are (`git_signing_env`):
+        # signing is what failed under srt, and a test that turned it off
+        # passed while every real confined commit failed.
+        from lrd.engine.base import git_signing_env
+
+        key = tmp_path / "id_ed25519"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+            check=True,
+            capture_output=True,
+        )
+        git = "git -c user.email=a@b -c user.name=a"
 
         def confined(script: str, cwd: Path, work_dir: Path | None) -> int:
             argv = wrapper_argv(
                 {"enabled": True, "settings": base}, data, work_dir=work_dir, name="probe"
             )
             env = {**os.environ, "LRD_CONFINED": "1", **task_env(data, work_dir)}
+            env.update(git_signing_env(key, env))
+            env.pop("SSH_AUTH_SOCK", None)
             return subprocess.run(
                 [*argv, "bash", "-c", script], cwd=cwd, env=env, capture_output=True, timeout=60
             ).returncode
