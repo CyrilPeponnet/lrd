@@ -86,7 +86,7 @@ whole loop, and inspect exactly what happened.
 ### 3.1 Prerequisites
 
 ```bash
-uv tool install "lrd[tui] @ git+https://github.com/CyrilPeponnet/lrd.git@v0.6.0"
+uv tool install "lrd[tui] @ git+https://github.com/CyrilPeponnet/lrd.git@v0.6.1"
 
 # An executor. Either:
 #   Claude Code CLI  → https://code.claude.com        (best with Anthropic models)
