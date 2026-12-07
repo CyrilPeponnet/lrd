@@ -86,7 +86,7 @@ whole loop, and inspect exactly what happened.
 ### 3.1 Prerequisites
 
 ```bash
-pip install -e ".[dev]"
+uv tool install "lrd[tui] @ git+https://github.com/CyrilPeponnet/lrd.git@v0.6.0"
 
 # An executor. Either:
 #   Claude Code CLI  → https://code.claude.com        (best with Anthropic models)
@@ -974,7 +974,7 @@ lrd skills show <skill_name>   # Show a skill's content
 lrd status   # Show status
 lrd surface owui [--once]   # Bridge an Open WebUI channel to the board (not yet verified live)
 lrd survey [--limit …] [--critic] [--json]   # What a window of runs spent its effort on
-lrd tui [task_id] [--interval …]   # Live board and transcript browser (requires: pip install lrd[tui])
+lrd tui [task_id] [--interval …]   # Live board and transcript browser (requires the `tui` extra)
 lrd update [--check] [--pull] [--source …]   # Check/pull framework updates
 lrd vault export   # Export decrypted vault (for debugging)
 lrd vault init   # Initialize a new vault

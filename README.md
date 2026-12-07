@@ -70,23 +70,32 @@ through the same gates:
 
 ## Quick start
 
-**Requirements:** Python 3.12+, git, and an executor:
+**Requirements:** [uv][uv] (it brings Python 3.12+), git, and an executor:
 [Claude Code][claude-code] (the default) or
 [pi][pi], installed and
 authenticated.
 
-```bash
-git clone https://github.com/CyrilPeponnet/lrd.git && cd lrd
-pip install -e .                    # or: uv sync
+Install the `lrd` command with [uv][uv], straight from a release tag. No clone needed:
 
-# A clone is the framework. An instance is one agent: its identity, memory and board.
+```bash
+uv tool install "lrd[tui] @ git+https://github.com/CyrilPeponnet/lrd.git@v0.6.0"
+
+# An instance is one agent: its identity, memory and board, in a git repo of its own.
 lrd create my-agent --role "Maintains the billing service" -o ~/my-agent
 cd ~/my-agent
 
 lrd run "Add a multiply(a, b) function to calc.py"    # one goal, no queue
 lrd daemon                                            # the board, continuously
-lrd tui                                               # watch it live (pip install 'lrd[tui]')
+lrd tui                                               # watch it live
 ```
+
+To try it without installing anything, prefix a command with
+`uvx --from "lrd @ git+https://github.com/CyrilPeponnet/lrd.git@v0.6.0"`.
+To move to another release, run `uv tool install --force` with its tag.
+
+An instance created this way runs on the installed `lrd`, and `lrd create` says so.
+Created from inside a clone instead, it carries the framework as a git subtree, which
+`lrd update` and `lrd contribute` need (see [Development](#development)).
 
 To hand it real work, give the goal a check that must pass:
 
@@ -159,7 +168,8 @@ is measured, and why each rule is there.
 ## Development
 
 ```bash
-pip install -e ".[dev]"
+git clone https://github.com/CyrilPeponnet/lrd.git && cd lrd
+uv sync --extra dev                # or: pip install -e ".[dev]"
 make lint         # ruff + flake8
 make typecheck    # mypy
 make test         # the full suite, with coverage
@@ -180,3 +190,4 @@ and the implementation by Claude Code under the same guidance.
 
 [claude-code]: https://code.claude.com
 [pi]: https://www.npmjs.com/package/@earendil-works/pi-coding-agent
+[uv]: https://docs.astral.sh/uv/

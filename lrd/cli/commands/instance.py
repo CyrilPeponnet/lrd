@@ -125,10 +125,9 @@ def cmd_create(args: argparse.Namespace) -> int:
             print(f"  Generation: {result.lineage.generation}")
         print("\nNext steps:")
         print(f"  1. cd {result.path}")
-        print("  2. Set up API key:")
-        print("     export ANTHROPIC_API_KEY='sk-...'")
-        print("     # Or set up encrypted vault (see docs)")
-        print("  3. Run: python -m lrd 'your goal'")
+        print("  2. Check the executor is installed and signed in: claude --version")
+        print("  3. Run one goal: lrd run 'your goal'")
+        print("     or the board: lrd daemon")
         return 0
     else:
         print(f"\nCreation failed: {result.error}")
