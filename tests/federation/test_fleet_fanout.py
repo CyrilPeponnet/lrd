@@ -633,3 +633,73 @@ class TestEdges:
         FleetConnector._announce(report, announced)
         out = capsys.readouterr()
         assert (out.out + out.err).count("import_hook exited 3") == 1
+
+
+class TestPeopleAndPeersTogether:
+    """A task that asks a person and a peer resumes once, with both answers."""
+
+    @staticmethod
+    def asks_both(coord: Instance) -> tuple[Task, str]:
+        from lrd.federation import people
+
+        people.put(coord.data_path, people.Person(person_id="cyril", role="operator"))
+        assert people.link(
+            coord.data_path, people.issue_code(coord.data_path, "cli:local"), "cyril"
+        ).success
+        task = running_task(coord, "Is it safe to deploy tonight?")
+        assert coord.bbs.ask(task.task_id, "q-freeze", "Any freeze this week?", []).success
+        (only,) = fan_out(coord, task, ["bob"])
+        assert coord.bbs.note_fleet_ask(task.task_id, only).success  # what the daemon's send does
+        return task, only
+
+    def test_the_person_first_waits_for_the_peer(self, fleet4: dict[str, Instance]) -> None:
+        from lrd.federation import commands
+
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        task, _ = self.asks_both(coord)
+        said = commands.answer(coord.bbs, "cli:local", "q-freeze", "no freeze")
+        assert said.success and "when the rest is in" in str(said.value)
+        assert coord.bbs.get_task(task.task_id).value.state is TaskState.AWAITING_PEER
+
+        bob.connector.sync()
+        finish_imported(bob, "bob: load 0.3")
+        assert coord.connector.sync()["closed"] == 1
+        back = coord.bbs.get_task(task.task_id).value
+        assert back.state is TaskState.APPROVED
+        assert "no freeze" in back.context and "bob: load 0.3" in back.context
+
+    def test_the_peer_first_waits_for_the_person(self, fleet4: dict[str, Instance]) -> None:
+        from lrd.federation import commands
+
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        task, _ = self.asks_both(coord)
+        bob.connector.sync()
+        finish_imported(bob, "bob: load 0.3")
+        assert coord.connector.sync()["closed"] == 0
+        assert coord.bbs.get_task(task.task_id).value.state is TaskState.AWAITING_PEER
+
+        said = commands.answer(coord.bbs, "cli:local", "q-freeze", "no freeze")
+        assert said.success and str(said.value).endswith("resumes")
+        back = coord.bbs.get_task(task.task_id).value
+        assert back.state is TaskState.APPROVED
+        assert "no freeze" in back.context and "bob: load 0.3" in back.context
+        assert "You asked 2 questions" in back.context
+
+        assert coord.connector.sync()["closed"] == 0  # nothing resumes twice
+        assert coord.fleet.outbox() == []
+
+    def test_an_unregistered_ask_is_found_by_the_connector(
+        self, fleet4: dict[str, Instance]
+    ) -> None:
+        """A send that skipped `note_fleet_ask` is still waited for after one sync."""
+        from lrd.federation import commands, people
+
+        coord = fleet4["coord"]
+        people.put(coord.data_path, people.Person(person_id="cyril", role="operator"))
+        people.link(coord.data_path, people.issue_code(coord.data_path, "cli:local"), "cyril")
+        task = running_task(coord)
+        coord.bbs.ask(task.task_id, "q1", "ok?", [])
+        fan_out(coord, task, ["bob"])
+        coord.connector.sync()
+        commands.answer(coord.bbs, "cli:local", "q1", "yes")
+        assert coord.bbs.get_task(task.task_id).value.state is TaskState.AWAITING_PEER

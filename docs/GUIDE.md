@@ -670,8 +670,9 @@ A `delegate` with a deadline, or refused with no other peer to try, ends instead
 waiting for ever: its gate decides if it has one, otherwise it fails with the reason.
 Nothing resolves while the run that sent the work is still going: a deadline that passes
 mid-run is settled when the task parks, and an answer that lands before then still counts.
-One limit: a task should wait on peers or on a person, not both. A person's answer
-(`lrd answer`) resumes the task at once, without waiting for its open asks.
+A task that asks a person (`lrd ask`) and peers in the same turn waits for all of them:
+whichever answer comes last, a person's `lrd answer` or a peer's result, resumes it once
+with every answer.
 
 ```bash
 lrd fleet send --peer eu-1 --intent ask --deadline 5m --needs cluster:eu-1 \

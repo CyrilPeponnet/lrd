@@ -204,6 +204,21 @@ class TestAPeerARunMayReach:
         assert message.meta == {"surface": "teams"} and message.intent == "ask"
         assert message.deadline == "2030-01-01T00:00:00+00:00" and message.depth == 1
 
+    def test_an_ask_is_noted_on_its_task_so_a_person_s_answer_waits(self, daemon) -> None:
+        from lrd.federation.bbs import TrustLevel
+
+        daemon._bbs.set_trust("b-02", "SHA256:b02", TrustLevel.TRUSTED)
+        self._fleet(daemon, "SHA256:b02")
+        task = daemon._bbs.publish_task(
+            goal="g", submitter_id="cyril", submitter_fingerprint="SHA256:x"
+        ).value
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, task.task_id)
+        _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "load?", "intent": "ask"})
+        _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "do it"})
+        asyncio.run(daemon._close_outbox(work))
+        assert daemon._bbs.get_task(task.task_id).value.fleet_asks == [task.task_id]
+
     def test_bad_meta_or_deadline_is_refused(self, daemon) -> None:
         from lrd.federation.bbs import TrustLevel
 

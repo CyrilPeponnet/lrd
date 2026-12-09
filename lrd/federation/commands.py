@@ -191,12 +191,14 @@ def answer(bbs: BBS, account: str, message_id: str, value: str) -> Result[str]:
     if not recorded.success:
         return Result.fail(recorded.error or "could not record the answer")
     if task.state is TaskState.AWAITING_PEER:
-        resumed = bbs.resume_with_peer_answer(
-            task.task_id, value, message_id, question=task.asks[message_id].get("question", "")
-        )
-        if not resumed.success:
-            return Result.fail(resumed.error or "could not resume")
-        return Result.ok(f"answered; {task.task_id} resumes")
+        settled = bbs.settle(task.task_id)
+        if settled.success:
+            return Result.ok(f"answered; {task.task_id} resumes")
+        if (settled.error or "").startswith("still waiting on"):
+            return Result.ok(
+                f"answered; {task.task_id} resumes when the rest is in ({settled.error})"
+            )
+        return Result.fail(settled.error or "could not resume")
     if task.state is TaskState.RUNNING:
         return Result.ok(f"answered; {task.task_id} resumes with it when its run ends")
     return Result.ok(f"recorded; {task.task_id} is {task.state.value} and stays so")

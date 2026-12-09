@@ -105,14 +105,9 @@ class ResultsMixin:
                 else ""
             )
             parked = self._bbs.park_for_peer(task_id, session=session)
-            # Answered while the run that asked was still going: resume now,
-            # there is nothing left to wait for.
-            answered = board.answered_asks() if parked.success and board else []
-            for mid in answered:
-                ask = board.asks[mid] if board else {}
-                self._bbs.resume_with_peer_answer(
-                    task_id, str(ask.get("answer", "")), mid, question=ask.get("question", "")
-                )
+            # Everything answered while the run was still going: resume now.
+            if parked.success:
+                self._bbs.settle(task_id)
             if parked.success:
                 console.print(f"  [accent]⇢ waiting on a peer[/accent] [dim]({task_id})[/dim]")
                 self._audit.log("awaiting_peer", task_id)

@@ -149,6 +149,8 @@ class Task:
     depth: int = 0
     # Peers' answers by exchange id, awaiting the join: {peer, status, text, question, at}.
     answers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Fleet asks sent for this task: the join waits on these and on `asks` together.
+    fleet_asks: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -190,6 +192,7 @@ class Task:
             "meta": self.meta,
             "depth": self.depth,
             "answers": self.answers,
+            "fleet_asks": self.fleet_asks,
         }
 
     @classmethod
@@ -228,6 +231,7 @@ class Task:
             meta={str(k): str(v) for k, v in (data.get("meta") or {}).items()},
             depth=int(data.get("depth") or 0),
             answers=dict(data.get("answers") or {}),
+            fleet_asks=[str(m) for m in data.get("fleet_asks") or []],
         )
 
     def open_asks(self) -> list[str]:
@@ -822,10 +826,27 @@ class TaskQueue:
         return self._update(task_id, change)
 
     def join_peer_answers(self, task_id: str, group: list[str]) -> Result[Task]:
-        """Resume a parked task once, with every answer in `group`.
+        """Resume a parked task once, with every answer in `group`: see `settle`."""
+        return self.settle(task_id, group)
 
-        Refused while the task is not parked or any exchange in the group
-        has no answer yet: the join waits for the last one, or its deadline.
+    def note_fleet_ask(self, task_id: str, message_id: str) -> Result[Task]:
+        """Record a fleet ask sent for this task, so the join waits for it."""
+
+        def change(task: Task) -> str:
+            if message_id in task.fleet_asks:
+                return "already noted"
+            task.fleet_asks.append(message_id)
+            return ""
+
+        return self._update(task_id, change)
+
+    def settle(self, task_id: str, group: list[str] | None = None) -> Result[Task]:
+        """Resume a parked task once, when everything it waits on has an answer.
+
+        It waits on its fleet asks (`fleet_asks`, plus `group`) and on the
+        questions it asked people (`asks`) together: whichever answer comes
+        last resumes it, with all of them. Refused while the task is not
+        parked or anything is still open.
         """
         found = self.provider.get(BBSObjectType.TASK, task_id)
         if not found.success or found.value is None:
@@ -833,18 +854,23 @@ class TaskQueue:
         task = Task.from_dict(found.value)
         if task.state is not TaskState.AWAITING_PEER:
             return Result.fail(f"Task is not waiting on a peer: {task.state.value}")
-        pending = [mid for mid in group if mid not in task.exchanges]
-        if not pending:
-            return Result.fail("nothing to join: every exchange was already resumed")
-        missing = [mid for mid in pending if mid not in task.answers]
+        task.fleet_asks += [m for m in group or [] if m not in task.fleet_asks]
+        fleet = [m for m in task.fleet_asks if m not in task.exchanges]
+        human = [m for m in task.asks if m not in task.exchanges]
+        missing = [m for m in fleet if m not in task.answers]
+        missing += [m for m in human if not task.asks[m].get("answer")]
         if missing:
             return Result.fail(f"still waiting on {', '.join(missing)}")
+        answers = {m: task.answers[m] for m in fleet}
+        answers |= {m: _person_answer(task.asks[m]) for m in human}
+        if not answers:
+            return Result.fail("nothing to join: every exchange was already resumed")
 
         self.provider.unlock(task_id)
-        task.context = f"{task.context}\n\n{_joined_text(task, pending)}".strip()
-        task.peer_result = "\n".join(_answer_line(task.answers[mid]) for mid in pending)
-        for mid in pending:
-            task.exchanges[mid] = _answer_line(task.answers[mid])[:500]
+        task.context = f"{task.context}\n\n{_joined_text(answers)}".strip()
+        task.peer_result = "\n".join(_answer_line(a) for a in answers.values())
+        for mid, answer in answers.items():
+            task.exchanges[mid] = _answer_line(answer)[:500]
         return self._restate(task, TaskState.APPROVED)
 
     def _update(self, task_id: str, change: Any) -> Result[Task]:
@@ -1304,23 +1330,31 @@ def _answer_line(answer: dict[str, Any]) -> str:
     return f"no answer from {peer} ({why})"
 
 
-def _joined_text(task: Task, group: list[str]) -> str:
+def _person_answer(ask: dict[str, Any]) -> dict[str, Any]:
+    """A person's answer to a task's question, in the shape of a peer's."""
+    return {
+        "peer": ask.get("answered_by") or "a person",
+        "status": "answered",
+        "text": str(ask.get("answer", "")),
+        "question": ask.get("question", ""),
+    }
+
+
+def _joined_text(answers: dict[str, dict[str, Any]]) -> str:
     """What a resumed run is told: one answer as before, several as a list."""
-    if len(group) == 1:
-        mid = group[0]
-        answer = task.answers[mid]
+    if len(answers) == 1:
+        ((mid, answer),) = answers.items()
         question = answer.get("question", "")
         asked = f"You asked (message {mid}): {question}\n" if question else ""
         return (
             f"{asked}A peer answered the part this instance could not do (message {mid}):\n"
             f"{_answer_line(answer)}\n\nUse it to finish the goal here."
         )
-    lines = [f"You asked {len(group)} peers. Their answers:"]
-    for mid in group:
-        answer = task.answers[mid]
+    lines = [f"You asked {len(answers)} questions. The answers:"]
+    for mid, answer in answers.items():
         lines.append(f"\n- {answer.get('peer', '?')} (message {mid})")
         if answer.get("question"):
             lines.append(f"  asked: {answer['question']}")
         lines.append(f"  {_answer_line(answer)}")
-    lines.append("\nUse them to finish the goal here, and say which peers gave no answer.")
+    lines.append("\nUse them to finish the goal here, and say which gave no answer.")
     return "\n".join(lines)

@@ -509,6 +509,8 @@ class FleetConnector(BaseConnector):
                     if resolution:  # no task to resume; the answer stays in the peer's results/
                         closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
                     continue
+                if message.task_id not in task.fleet_asks and task.state.value not in _ENDED:
+                    self.bbs.note_fleet_ask(local_id, message.task_id)
                 held = task.answers.get(message.task_id, {})
                 fresh = not held or (
                     held.get("status") == "timeout" and resolution and resolution[1] != "timeout"

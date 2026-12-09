@@ -327,10 +327,11 @@ The design is `docs/DESIGN.md`, "Fleet".
   belongs in `Fleet`, above it. A new backend joins `BACKENDS` in
   `tests/federation/test_fleet_transport.py` and the `remote` fixture of
   `test_fleet.py`, and passes both unchanged. `memory://<name>` is for tests.
-- **A task's `ask`s are joined** (`_close_delegated`, `join_peer_answers`): one
-  resume when every ask is answered, failed, declined with nowhere else to go,
-  or past its deadline. Don't resume per answer. A late answer is recorded on
-  `Task.answers`, never resumed.
+- **A task's `ask`s are joined** (`BBS.settle`): one resume when every fleet ask
+  (`Task.fleet_asks`) is answered, failed, declined with nowhere else to go, or
+  past its deadline, and every question to a person (`Task.asks`) is answered.
+  Both answer paths call `settle`; don't resume per answer. A late answer is
+  recorded on `Task.answers`, never resumed.
 - Depth is stamped and checked in `Fleet.send(message, origin_depth)`; every
   sender passes the asking task's `depth`. The recipient checks again in
   `_refusal`. The import hook (`federation/import_hook.py`) runs after trust,
