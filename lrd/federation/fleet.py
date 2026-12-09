@@ -36,6 +36,7 @@ DECLINED = "declined"
 RESULTS = "results"
 SKILLS = "skills"
 PROCEDURES = "procedures"
+EXPIRED = "expired"  # asks whose deadline passed: a late answer to one is recorded, not resumed
 ROSTER_FILE = "roster.json"
 ROSTER_SIG_FILE = "roster.sig"
 
@@ -77,6 +78,64 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+#: Limits on `FleetMessage.meta`: it is routing context, not a payload.
+META_MAX_KEYS = 16
+META_MAX_KEY = 64
+META_MAX_VALUE = 512
+META_MAX_BYTES = 4096
+
+
+def check_meta(meta: Any) -> str:
+    """Why `meta` is not acceptable, or "" when it is: a small str -> str map."""
+    if not isinstance(meta, dict):
+        return "meta must be a mapping of strings"
+    if len(meta) > META_MAX_KEYS:
+        return f"meta has {len(meta)} keys; at most {META_MAX_KEYS}"
+    for key, value in meta.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            return "meta keys and values must be strings"
+        if not key or len(key) > META_MAX_KEY:
+            return f"meta key {key[:40]!r} must be 1 to {META_MAX_KEY} characters"
+        if len(value) > META_MAX_VALUE:
+            return f"meta value for {key!r} is over {META_MAX_VALUE} characters"
+    if len(json.dumps(meta).encode()) > META_MAX_BYTES:
+        return f"meta is over {META_MAX_BYTES} bytes"
+    return ""
+
+
+def parse_duration(text: str) -> float:
+    """Seconds in `300`, `90s`, `5m`, `2h` or `1d`. Raises ValueError otherwise."""
+    value = str(text).strip().lower()
+    scale = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(value[-1:], 0)
+    number = float(value[:-1] if scale else value)
+    seconds = number * (scale or 1)
+    if seconds <= 0:
+        raise ValueError(f"not a positive duration: {text}")
+    return seconds
+
+
+def deadline_in(text: str) -> str:
+    """The ISO deadline `text` (a duration) from now, or "" for none."""
+    if not str(text or "").strip():
+        return ""
+    from datetime import timedelta
+
+    return (datetime.now(UTC) + timedelta(seconds=parse_duration(text))).isoformat()
+
+
+def past_deadline(deadline: str, now: datetime | None = None) -> bool:
+    """Whether an ISO deadline has passed; "" or unreadable never has."""
+    if not deadline:
+        return False
+    try:
+        when = datetime.fromisoformat(deadline)
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return (now or datetime.now(UTC)) >= when
+
+
 @dataclass
 class FleetConfig:
     """Where the fleet lives, how often to look, and whose word counts."""
@@ -92,6 +151,8 @@ class FleetConfig:
     # What direct kinship grants on its own: none | trusted | delegated.
     # `trusted` by default — family gets heard, not obeyed.
     lineage_trust: str = "trusted"
+    # Most hops a piece of work may travel: 1 means imported work cannot be sent on.
+    max_depth: int = 1
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FleetConfig:
@@ -102,6 +163,7 @@ class FleetConfig:
             authority=str(data.get("authority", "")),
             authority_fingerprint=str(data.get("authority_fingerprint", "")),
             lineage_trust=str(data.get("lineage_trust", "trusted")),
+            max_depth=int(data.get("max_depth", 1)),
         )
 
     def lineage_level(self) -> Any:
@@ -148,6 +210,12 @@ class FleetMessage:
     # `on_task` pointing home. A peer that predates the field ignores it and
     # answers under the exchange id, which is all the sender needs.
     on_task: str = ""
+    # Sender's structured context, carried verbatim to the recipient's task (see `check_meta`).
+    meta: dict[str, str] = field(default_factory=dict)
+    # Hops this work has travelled; a recipient refuses more than its `max_depth`.
+    depth: int = 1
+    # When the sender stops waiting (ISO time, "" for never); a recipient refuses it after.
+    deadline: str = ""
 
     @property
     def local_task(self) -> str:
@@ -160,7 +228,14 @@ class FleetMessage:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FleetMessage:
         known = cls.__dataclass_fields__
-        return cls(**{k: v for k, v in data.items() if k in known})
+        message = cls(**{k: v for k, v in data.items() if k in known})
+        # A peer's file is input: a bad depth reads as over any cap, never as 0.
+        try:
+            message.depth = int(message.depth)
+        except (TypeError, ValueError):
+            message.depth = 1_000_000
+        message.deadline = str(message.deadline or "")
+        return message
 
 
 @dataclass
@@ -817,7 +892,7 @@ class Fleet:
         """The roster this agent publishes, if it is an authority."""
         return self.state().get(ROSTER_FILE, "")
 
-    def send(self, message: FleetMessage) -> Result[str]:
+    def send(self, message: FleetMessage, origin_depth: int = 0) -> Result[str]:
         """Address work to a peer by adding it to this agent's outbox.
 
         The same goal to the same peer is sent once. `lrd fleet send` builds
@@ -832,6 +907,15 @@ class Fleet:
         too, because closing the work drops it from the outbox.
         """
         message.from_id = message.from_id or self.agent_id
+        message.depth = origin_depth + 1
+        if message.depth > self.config.max_depth:
+            return Result.fail(
+                f"delegation depth {message.depth} is over this instance's max_depth"
+                f" {self.config.max_depth}: work imported from a peer is not sent on"
+            )
+        bad = check_meta(message.meta)
+        if bad:
+            return Result.fail(bad)
         for pending in self.outbox():
             if pending.to == message.to and pending.goal == message.goal:
                 return Result.ok(pending.task_id)

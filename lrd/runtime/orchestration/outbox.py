@@ -165,7 +165,7 @@ class OutboxMixin:
         """Work addressed to a peer, under the asking task's id, as this
         instance. The recipient must be a verified peer; work that needs this
         host's environment is never sent (`env:` needs)."""
-        from lrd.federation.fleet import FleetMessage
+        from lrd.federation.fleet import FleetMessage, check_meta
 
         if self._fleet is None or self._agent is None:
             return "no fleet"
@@ -176,6 +176,13 @@ class OutboxMixin:
         peer = next((p for p in self._fleet.peers() if p.agent_id == to), None)
         if peer is None or not peer.verified or not self._trusts(peer):
             return f"no such verified peer this instance trusts: {to}"
+        meta = request.get("meta") or {}
+        bad = check_meta(meta)
+        if bad:
+            return bad
+        deadline = str(request.get("deadline", "") or "")
+        if deadline and not _is_time(deadline):
+            return f"deadline is not an ISO time: {deadline}"
         message_id = self._exchange_id(task_id)
         message = FleetMessage(
             task_id=message_id,
@@ -190,8 +197,12 @@ class OutboxMixin:
             kind=str(request.get("kind", "") or ""),
             from_id=self._agent.name,
             from_fingerprint=self._agent.fingerprint,
+            meta={str(k): str(v) for k, v in meta.items()},
+            deadline=deadline,
         )
-        sent = await asyncio.to_thread(self._fleet.send, message)
+        found = self._bbs.get_task(task_id) if self._bbs else None
+        depth = found.value.depth if found is not None and found.success and found.value else 0
+        sent = await asyncio.to_thread(self._fleet.send, message, depth)
         return "" if sent.success else sent.error or "could not send"
 
     def _trusts(self: AgentDaemon, peer: Any) -> bool:
@@ -240,3 +251,14 @@ _HANDLERS: dict[str, Any] = {
     "bbs.submit": OutboxMixin._outbox_bbs_submit,
     "fleet.send": OutboxMixin._outbox_fleet_send,
 }
+
+
+def _is_time(text: str) -> bool:
+    """Whether `text` reads as an ISO time."""
+    from datetime import datetime
+
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    return True

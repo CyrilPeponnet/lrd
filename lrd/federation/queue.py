@@ -143,6 +143,12 @@ class Task:
     # The board's order, where an operator set one: lower runs first. It is
     # the board's, like `state`, not the request's — outside the signature.
     order: float | None = None
+    # Where peer work came from, as the sender gave it (str -> str). Signed when set.
+    meta: dict[str, str] = field(default_factory=dict)
+    # Delegation hops behind this task: 0 when asked here, n when imported at hop n.
+    depth: int = 0
+    # Peers' answers by exchange id, awaiting the join: {peer, status, text, question, at}.
+    answers: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -181,6 +187,9 @@ class Task:
             "asks": self.asks,
             "notes": self.notes,
             "order": self.order,
+            "meta": self.meta,
+            "depth": self.depth,
+            "answers": self.answers,
         }
 
     @classmethod
@@ -216,6 +225,9 @@ class Task:
             asks=dict(data.get("asks") or {}),
             notes=list(data.get("notes") or []),
             order=data.get("order"),
+            meta={str(k): str(v) for k, v in (data.get("meta") or {}).items()},
+            depth=int(data.get("depth") or 0),
+            answers=dict(data.get("answers") or {}),
         )
 
     def open_asks(self) -> list[str]:
@@ -268,7 +280,12 @@ SIGNED_FIELDS = (
     # Signed only when set, so tasks signed before it existed still verify —
     # and a requester added to a task that had none voids its signature.
     "requested_by",
+    "meta",
+    "depth",
 )
+
+#: Fields signed only when set, so a signature made before they existed still verifies.
+_SIGNED_WHEN_SET = ("requested_by", "meta", "depth")
 
 
 def signing_payload(task: Task) -> bytes:
@@ -281,7 +298,7 @@ def signing_payload(task: Task) -> bytes:
         {
             name: getattr(task, name)
             for name in SIGNED_FIELDS
-            if name != "requested_by" or task.requested_by
+            if name not in _SIGNED_WHEN_SET or getattr(task, name)
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -518,6 +535,8 @@ class TaskQueue:
         compete: list[str] | None = None,
         kind: str = "",
         needs: list[str] | None = None,
+        meta: dict[str, str] | None = None,
+        depth: int = 0,
     ) -> Result[Task]:
         """Publish a task to this agent's own BBS.
 
@@ -553,6 +572,8 @@ class TaskQueue:
             executor=executor,
             compete=list(compete or []),
             needs=list(needs or []),
+            meta=dict(meta or {}),
+            depth=depth,
             state=TaskState.PENDING,
         )
 
@@ -755,6 +776,72 @@ class TaskQueue:
             f"{task.context}\n\n{asked}A peer answered the part this instance could"
             f" not do (message {key}):\n{answer}\n\nUse it to finish the goal here."
         ).strip()
+        return self._restate(task, TaskState.APPROVED)
+
+    def record_peer_answer(
+        self,
+        task_id: str,
+        exchange: str,
+        peer: str,
+        status: str,
+        text: str,
+        question: str = "",
+    ) -> Result[Task]:
+        """Keep a peer's answer to one exchange until the task's join.
+
+        `status` is answered, failed, declined or timeout. The first answer
+        per exchange is kept. One that arrives after the join resumed the
+        task is kept beside it as `late` and resumes nothing.
+        """
+
+        def change(task: Task) -> str:
+            held = task.answers.get(exchange)
+            if held is not None:
+                if (
+                    exchange in task.exchanges
+                    and held.get("status") != "answered"
+                    and "late" not in held
+                ):
+                    held["late"] = {"status": status, "text": text[:2000], "at": _utc_now()}
+                    return ""
+                return f"message {exchange} already has an answer ({held.get('status')})"
+            if exchange in task.exchanges:
+                return f"message {exchange} was already answered: {task.exchanges[exchange][:120]}"
+            task.answers[exchange] = {
+                "peer": peer,
+                "status": status,
+                "text": text[:4000],
+                "question": question[:1000],
+                "at": _utc_now(),
+            }
+            return ""
+
+        return self._update(task_id, change)
+
+    def join_peer_answers(self, task_id: str, group: list[str]) -> Result[Task]:
+        """Resume a parked task once, with every answer in `group`.
+
+        Refused while the task is not parked or any exchange in the group
+        has no answer yet: the join waits for the last one, or its deadline.
+        """
+        found = self.provider.get(BBSObjectType.TASK, task_id)
+        if not found.success or found.value is None:
+            return Result.fail(found.error or "Task not found")
+        task = Task.from_dict(found.value)
+        if task.state is not TaskState.AWAITING_PEER:
+            return Result.fail(f"Task is not waiting on a peer: {task.state.value}")
+        pending = [mid for mid in group if mid not in task.exchanges]
+        if not pending:
+            return Result.fail("nothing to join: every exchange was already resumed")
+        missing = [mid for mid in pending if mid not in task.answers]
+        if missing:
+            return Result.fail(f"still waiting on {', '.join(missing)}")
+
+        self.provider.unlock(task_id)
+        task.context = f"{task.context}\n\n{_joined_text(task, pending)}".strip()
+        task.peer_result = "\n".join(_answer_line(task.answers[mid]) for mid in pending)
+        for mid in pending:
+            task.exchanges[mid] = _answer_line(task.answers[mid])[:500]
         return self._restate(task, TaskState.APPROVED)
 
     def _update(self, task_id: str, change: Any) -> Result[Task]:
@@ -1199,3 +1286,38 @@ class TaskQueue:
         if not result.success or result.value is None:
             return []
         return [TaskResult.from_dict(r) for r in result.value]
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _answer_line(answer: dict[str, Any]) -> str:
+    """One exchange's outcome: the answer, or why there is none."""
+    peer, status, text = answer.get("peer", "?"), answer.get("status", ""), answer.get("text", "")
+    if status == "answered":
+        return str(text)
+    why = f"{status}: {text}" if text else status
+    return f"no answer from {peer} ({why})"
+
+
+def _joined_text(task: Task, group: list[str]) -> str:
+    """What a resumed run is told: one answer as before, several as a list."""
+    if len(group) == 1:
+        mid = group[0]
+        answer = task.answers[mid]
+        question = answer.get("question", "")
+        asked = f"You asked (message {mid}): {question}\n" if question else ""
+        return (
+            f"{asked}A peer answered the part this instance could not do (message {mid}):\n"
+            f"{_answer_line(answer)}\n\nUse it to finish the goal here."
+        )
+    lines = [f"You asked {len(group)} peers. Their answers:"]
+    for mid in group:
+        answer = task.answers[mid]
+        lines.append(f"\n- {answer.get('peer', '?')} (message {mid})")
+        if answer.get("question"):
+            lines.append(f"  asked: {answer['question']}")
+        lines.append(f"  {_answer_line(answer)}")
+    lines.append("\nUse them to finish the goal here, and say which peers gave no answer.")
+    return "\n".join(lines)

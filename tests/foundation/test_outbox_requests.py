@@ -149,7 +149,8 @@ class TestAPeerARunMayReach:
             def outbox(self):
                 return []
 
-            def send(self, message):
+            def send(self, message, origin_depth=0):
+                message.depth = origin_depth + 1
                 sent.append(message)
                 return Result.ok("sent")
 
@@ -182,6 +183,38 @@ class TestAPeerARunMayReach:
         sent = self._fleet(daemon, "SHA256:b02")
         self._send(daemon)
         assert [m.to for m in sent] == ["b-02"]
+
+    def test_meta_deadline_and_depth_travel_with_the_message(self, daemon) -> None:
+        from lrd.federation.bbs import TrustLevel
+
+        daemon._bbs.set_trust("b-02", "SHA256:b02", TrustLevel.TRUSTED)
+        sent = self._fleet(daemon, "SHA256:b02")
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        request = {
+            "to": "b-02",
+            "goal": "load?",
+            "intent": "ask",
+            "meta": {"surface": "teams"},
+            "deadline": "2030-01-01T00:00:00+00:00",
+        }
+        _ask(daemon, work, "fleet.send", request)
+        asyncio.run(daemon._close_outbox(work))
+        (message,) = sent
+        assert message.meta == {"surface": "teams"} and message.intent == "ask"
+        assert message.deadline == "2030-01-01T00:00:00+00:00" and message.depth == 1
+
+    def test_bad_meta_or_deadline_is_refused(self, daemon) -> None:
+        from lrd.federation.bbs import TrustLevel
+
+        daemon._bbs.set_trust("b-02", "SHA256:b02", TrustLevel.TRUSTED)
+        sent = self._fleet(daemon, "SHA256:b02")
+        work = daemon.data_path / "workspace" / "tasks" / "t-1"
+        daemon._own_outbox(work, "task-1")
+        _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "x", "meta": {"k": "v" * 600}})
+        _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "y", "deadline": "tomorrow"})
+        asyncio.run(daemon._close_outbox(work))
+        assert sent == []
 
     def test_requests_past_the_limit_are_dropped(self, daemon) -> None:
         from lrd.runtime.orchestration import outbox as handlers

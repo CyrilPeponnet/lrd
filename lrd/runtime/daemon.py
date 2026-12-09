@@ -331,7 +331,7 @@ class AgentDaemon(
                     connector = FleetConnector(
                         self._bbs,
                         fleet,
-                        FleetConnectorConfig(poll=float(conn_config.get("poll", 30.0))),
+                        FleetConnectorConfig.from_dict(conn_config or {}),
                         card=build_card,
                         reroute=functools.partial(self._reroute, fleet),
                         procedures=self.shared_procedures,

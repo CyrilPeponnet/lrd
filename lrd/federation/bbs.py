@@ -593,6 +593,8 @@ class BBS:
     get_awaiting_peer_tasks = _delegate("get_awaiting_peer_tasks")
     park_for_peer = _delegate("park_for_peer")
     resume_with_peer_answer = _delegate("resume_with_peer_answer")
+    record_peer_answer = _delegate("record_peer_answer")
+    join_peer_answers = _delegate("join_peer_answers")
     ask = _delegate("ask")
     record_answer = _delegate("record_answer")
     add_note = _delegate("add_note")

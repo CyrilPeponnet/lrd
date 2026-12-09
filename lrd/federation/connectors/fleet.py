@@ -17,11 +17,19 @@ import asyncio
 import contextlib
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from lrd.federation.connectors import BaseConnector, ConnectorConfig
-from lrd.federation.fleet import Fleet, FleetResult, _now
+from lrd.federation.fleet import (
+    EXPIRED,
+    OUTBOX,
+    Fleet,
+    FleetResult,
+    _now,
+    check_meta,
+    past_deadline,
+)
 from lrd.federation.routing import unmet_needs
 
 if TYPE_CHECKING:
@@ -38,10 +46,39 @@ class FleetConnectorConfig(ConnectorConfig):
     # not a refusal, and re-addressing too eagerly duplicates a run that is
     # already happening. 0 disables it, leaving only explicit refusals.
     readdress_after: float = 1800.0
+    # Command run on each peer message before it is imported (`federation/import_hook.py`).
+    import_hook: str = ""
+    import_hook_timeout: float = 30.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FleetConnectorConfig:
+        """From the `daemon.connectors.fleet` section."""
+        return cls(
+            poll=float(data.get("poll", 30.0)),
+            readdress_after=float(data.get("readdress_after", 1800.0)),
+            import_hook=str(data.get("import_hook", "") or ""),
+            import_hook_timeout=float(data.get("import_hook_timeout", 30.0)),
+        )
+
+
+#: How long an expired ask is watched for a late answer.
+LATE_WINDOW = 86400.0
+
+
+@dataclass
+class Closing:
+    """What one cycle's `_close_delegated` did, and what it needs published."""
+
+    closed: int = 0
+    late: int = 0
+    drop: list[str] = field(default_factory=list)
+    extra: dict[str, str] = field(default_factory=dict)
 
 
 class FleetConnector(BaseConnector):
-    """Polls a git remote for work addressed to this agent."""
+    """Polls the fleet for work addressed to this agent."""
+
+    config: FleetConnectorConfig
 
     def __init__(
         self,
@@ -230,16 +267,45 @@ class FleetConnector(BaseConnector):
                         )
                     continue
 
+                refusal = self._refusal(message)
+                verdict = None
+                if not refusal and self.config.import_hook:
+                    verdict = self._hook(peer, level, message)
+                    if verdict.action == "error":
+                        report["errors"].append(f"{message.task_id}: {verdict.reason}")
+                        continue  # offered again next cycle, never refused for a broken hook
+                    if verdict.action == "refuse":
+                        refusal = verdict.reason
+                if refusal:
+                    report["declined"] += 1
+                    if message.task_id not in refused:
+                        refusals.append(
+                            {
+                                "task_id": message.task_id,
+                                "from": peer.agent_id,
+                                "reason": refusal,
+                                "at": _now(),
+                            }
+                        )
+                    continue
+
                 published = self.bbs.publish_task(
-                    goal=message.goal,
+                    goal=(verdict.goal if verdict and verdict.goal else message.goal),
                     submitter_id=peer.agent_id,
                     submitter_fingerprint=peer.fingerprint,
-                    context=message.context,
+                    context=(
+                        verdict.context
+                        if verdict and verdict.context is not None
+                        else message.context
+                    ),
                     priority=message.priority,
                     source="fleet",
                     verifier=message.verifier,
+                    executor=(verdict.executor if verdict and verdict.executor else ""),
                     kind=message.kind,
                     needs=list(message.needs or []),
+                    meta=dict(message.meta or {}),
+                    depth=message.depth,
                 )
                 if not published.success or published.value is None:
                     report["errors"].append(f"{message.task_id}: {published.error}")
@@ -281,9 +347,11 @@ class FleetConnector(BaseConnector):
             ledger = None
         report["ledger"] = ledger is not None
 
-        report["closed"] = self._close_delegated(peers)
         moved = self._readdress(peers, report)
         report["readdressed"] = len(moved)
+        closing = self._close_delegated(peers, {m.task_id for m in moved})
+        report["closed"] = closing.closed
+        report["late"] = closing.late
         shared = self.procedures() if self.procedures else None
         if shared is not None:
             report["procedures"] = len(shared)
@@ -295,9 +363,14 @@ class FleetConnector(BaseConnector):
             or shared is not None
             or card is not None
             or ledger is not None
+            or closing.drop
+            or closing.extra
         ):
             from lrd.federation.fleet import LEDGER_FILE
 
+            extra = dict(closing.extra)
+            if ledger is not None:
+                extra[LEDGER_FILE] = json.dumps(ledger, indent=2, sort_keys=True)
             pushed = self.fleet.publish(
                 card=card,
                 outbox=moved or None,
@@ -305,11 +378,8 @@ class FleetConnector(BaseConnector):
                 declined=refusals,
                 results=results,
                 procedures=shared,
-                extra=(
-                    {LEDGER_FILE: json.dumps(ledger, indent=2, sort_keys=True)}
-                    if ledger is not None
-                    else None
-                ),
+                drop=closing.drop or None,
+                extra=extra or None,
             )
             if not pushed.success:
                 report["errors"].append(pushed.error or "publish failed")
@@ -359,7 +429,7 @@ class FleetConnector(BaseConnector):
 
         moved = []
         for message in self._outbox():
-            if message.task_id in taken:
+            if message.task_id in taken or past_deadline(message.deadline):
                 continue
             refused = set(refused_by.get(message.task_id) or ())
             # Only act while the message still sits with a peer that said no;
@@ -385,91 +455,235 @@ class FleetConnector(BaseConnector):
                 moved.append(message)
         return moved
 
-    def _close_delegated(self, peers: list[Any]) -> int:
-        """Finish local tasks that a peer has since completed for us.
+    def _close_delegated(self, peers: list[Any], moved: set[str] | None = None) -> Closing:
+        """Carry peers' answers back to the local tasks that asked.
 
-        Results were read only to rank peers; nothing carried them back to
-        the task that was handed over. So a delegated task stayed `running`
-        for ever — the work was done, on somebody else's machine, and this
-        side never noticed. An unattended fleet cannot pass work around until
-        the round trip closes.
+        Each outbox message resolves once: a result (answered or failed), a
+        refusal nobody re-addressed it from (declined), or its deadline
+        passing (timeout). A `delegate` resolves its task at once, as before.
+        `ask`s are joined: their task resumes once, when every ask it has
+        open is resolved, with all the answers. An ask still unanswered at
+        the join is kept under `expired/`, so a late answer is recorded on
+        the task and resumes nothing.
 
-        The peer's outcome is recorded verbatim, attributed to the peer.
-        Whether it was any good is the verifier's business, the same as for
-        work run here.
+        Args:
+            peers: Peers from this cycle's fetch.
+            moved: Messages re-addressed this cycle, which are not resolved yet.
 
         Returns:
-            How many local tasks this cycle moved on — closed outright, or
-            re-queued to finish here with the peer's answer in hand.
+            Tasks moved on, late answers recorded, and what to publish.
         """
-        from lrd.federation.fleet import OUTBOX
-
-        mine = {m.task_id: m for m in self._outbox()}
-        closed = 0
-        for peer in peers:
-            if not peer.verified:
-                continue
+        moved = moved or set()
+        closing = Closing()
+        verified = [p for p in peers if p.verified]
+        answers: dict[str, tuple[str, FleetResult]] = {}
+        for peer in verified:
             for outcome in peer.results:
-                message = mine.get(outcome.task_id)
-                if message is None:
-                    continue
-                local_id = getattr(message, "local_task", outcome.task_id)
-                local = self.bbs.get_task(local_id)
-                task = local.value if local.success else None
-                # An `ask` wants to continue whatever the answer: it was a
-                # question asked so the task could go on, and closing the task
-                # on it — which a verifier-less delegation does — ended a run
-                # that had only paused to ask.
-                if getattr(message, "intent", "delegate") == "ask":
-                    if task is None:
-                        continue
-                    answer = outcome.summary
-                    if outcome.outcome != "success":
-                        answer = f"{peer.agent_id} could not answer ({outcome.outcome}): {answer}"
-                    resumed = self.bbs.resume_with_peer_answer(
-                        local_id, answer, outcome.task_id, question=message.goal
+                answers.setdefault(outcome.task_id, (peer.agent_id, outcome))
+        declines: dict[str, dict[str, str]] = {}
+        for peer in verified:
+            for record in peer.declines:
+                if str(record.get("from")) == self.fleet.agent_id:
+                    declines.setdefault(str(record.get("task_id")), {})[peer.agent_id] = str(
+                        record.get("reason") or "declined"
                     )
-                    if resumed.success:
-                        self.fleet.publish(drop=[f"{OUTBOX}/{outcome.task_id}.json"])
-                        closed += 1
-                    continue
-                # A peer answered the *question*. Whether that finishes the
-                # task depends on what the task wanted: a goal with a verifier
-                # names something that must exist *here*, so the answer is an
-                # input to a second attempt rather than the end of the work.
-                # Closing those on the peer's word marked them delivered with
-                # an empty repo and the local gate never run.
-                resumable = (
-                    task is not None
-                    and bool(task.verifier)
-                    and outcome.task_id not in task.exchanges
-                    and not (task.peer_result and not task.exchanges)
-                    and outcome.outcome == "success"
-                )
-                if resumable:
-                    resumed = self.bbs.resume_with_peer_answer(
-                        local_id, outcome.summary, outcome.task_id, question=message.goal
-                    )
-                    if resumed.success:
-                        self.fleet.publish(drop=[f"{OUTBOX}/{outcome.task_id}.json"])
-                        closed += 1
-                    continue
 
-                done = self.bbs.complete_task(
-                    local_id,
-                    outcome=outcome.outcome,
-                    summary=outcome.summary,
-                    executor=f"fleet:{peer.agent_id}",
-                )
-                if not done.success:
-                    # Already closed, or never ours: either way not an error
-                    # worth reporting every cycle.
+        groups: dict[str, list[Any]] = {}
+        for message in self._outbox():
+            local_id = message.local_task
+            found = self.bbs.get_task(local_id)
+            task = found.value if found.success else None
+            resolution = self._resolution(message, answers, declines, moved)
+            if message.intent == "ask":
+                if task is None:
                     continue
-                # Drop the message: the work is finished, and leaving it in
-                # the outbox invites a re-address of something already done.
-                self.fleet.publish(drop=[f"{OUTBOX}/{outcome.task_id}.json"])
-                closed += 1
-        return closed
+                if resolution and message.task_id not in task.answers:
+                    self.bbs.record_peer_answer(
+                        local_id, message.task_id, *resolution, question=message.goal
+                    )
+                groups.setdefault(local_id, []).append(message)
+                continue
+            if message.task_id in answers:
+                peer_id, outcome = answers[message.task_id]
+                if self._close_on_result(message, task, peer_id, outcome):
+                    closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
+                    closing.closed += 1
+            elif resolution and task is not None:
+                if self._close_unanswered(message, task, *resolution):
+                    closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
+                    closing.closed += 1
+
+        for local_id, messages in groups.items():
+            joined = self.bbs.join_peer_answers(local_id, [m.task_id for m in messages])
+            if not joined.success or joined.value is None:
+                found = self.bbs.get_task(local_id)
+                task = found.value if found.success else None
+                if task is not None and all(m.task_id in task.exchanges for m in messages):
+                    # Resumed before the join existed: nothing left to wait for.
+                    closing.drop += [f"{OUTBOX}/{m.task_id}.json" for m in messages]
+                continue
+            closing.closed += 1
+            for message in messages:
+                closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
+                held = joined.value.answers.get(message.task_id, {})
+                if held.get("status") == "timeout":
+                    closing.extra[f"{EXPIRED}/{message.task_id}.json"] = json.dumps(
+                        {
+                            "task_id": message.task_id,
+                            "local_task": local_id,
+                            "to": message.to,
+                            "at": _now(),
+                        },
+                        indent=2,
+                    )
+        closing.late = self._late_answers(answers, closing)
+        return closing
+
+    def _resolution(
+        self,
+        message: Any,
+        answers: dict[str, tuple[str, FleetResult]],
+        declines: dict[str, dict[str, str]],
+        moved: set[str],
+    ) -> tuple[str, str, str] | None:
+        """(peer, status, text) once this message is resolved, else None."""
+        if message.task_id in answers:
+            peer_id, outcome = answers[message.task_id]
+            status = "answered" if outcome.outcome == "success" else "failed"
+            text = (
+                outcome.summary if status == "answered" else f"{outcome.outcome}: {outcome.summary}"
+            )
+            return peer_id, status, text
+        if message.task_id in moved:
+            return None
+        refused = declines.get(message.task_id, {})
+        if message.to in refused:
+            return message.to, "declined", refused[message.to]
+        if past_deadline(message.deadline):
+            return message.to, "timeout", f"deadline {message.deadline} passed"
+        return None
+
+    def _close_on_result(self, message: Any, task: Any, peer_id: str, outcome: FleetResult) -> bool:
+        """A `delegate` answered: resume a gated task with it, or close on it."""
+        # A gated goal must exist here: the answer feeds a second attempt.
+        resumable = (
+            task is not None
+            and bool(task.verifier)
+            and outcome.task_id not in task.exchanges
+            and not (task.peer_result and not task.exchanges)
+            and outcome.outcome == "success"
+        )
+        if resumable:
+            resumed = self.bbs.resume_with_peer_answer(
+                message.local_task, outcome.summary, outcome.task_id, question=message.goal
+            )
+            return bool(resumed.success)
+        done = self.bbs.complete_task(
+            message.local_task,
+            outcome=outcome.outcome,
+            summary=outcome.summary,
+            executor=f"fleet:{peer_id}",
+        )
+        return bool(done.success)
+
+    def _close_unanswered(
+        self, message: Any, task: Any, peer_id: str, status: str, text: str
+    ) -> bool:
+        """A `delegate` refused with nowhere else to go, or past its deadline."""
+        from lrd.federation.queue import TaskState
+
+        if task.state not in (TaskState.AWAITING_PEER, TaskState.RUNNING):
+            return False
+        why = f"no answer from {peer_id} ({status}: {text})"
+        if task.verifier:
+            # Its own gate decides whether this instance can finish it after all.
+            return bool(
+                self.bbs.resume_with_peer_answer(
+                    message.local_task, why, message.task_id, question=message.goal
+                ).success
+            )
+        return bool(
+            self.bbs.complete_task(
+                message.local_task, outcome="failure", summary=why, executor=f"fleet:{peer_id}"
+            ).success
+        )
+
+    def _late_answers(self, answers: dict[str, tuple[str, FleetResult]], closing: Closing) -> int:
+        """Answers to asks that expired before the join: recorded, never resumed."""
+        from datetime import datetime
+
+        late = 0
+        for path, raw in self.fleet.state().items():
+            if not path.startswith(f"{EXPIRED}/"):
+                continue
+            try:
+                record = json.loads(raw)
+            except json.JSONDecodeError:
+                closing.drop.append(path)
+                continue
+            message_id = str(record.get("task_id", ""))
+            if message_id in answers:
+                peer_id, outcome = answers[message_id]
+                status = "answered" if outcome.outcome == "success" else "failed"
+                self.bbs.record_peer_answer(
+                    str(record.get("local_task", "")), message_id, peer_id, status, outcome.summary
+                )
+                closing.drop.append(path)
+                late += 1
+                continue
+            try:
+                age = (
+                    datetime.now().astimezone() - datetime.fromisoformat(str(record.get("at")))
+                ).total_seconds()
+            except (TypeError, ValueError):
+                age = LATE_WINDOW
+            if age >= LATE_WINDOW:
+                closing.drop.append(path)
+        return late
+
+    def _refusal(self, message: Any) -> str:
+        """Why this instance will not import a message, before any hook: "" if it will."""
+        cap = self.fleet.config.max_depth
+        if message.depth > cap:
+            return f"delegation depth {message.depth} is over this instance's max_depth {cap}"
+        if past_deadline(message.deadline):
+            return f"deadline {message.deadline} passed before it was imported"
+        bad = check_meta(message.meta)
+        if bad:
+            return bad
+        return ""
+
+    def _hook(self, peer: Any, level: Any, message: Any) -> Any:
+        """Run the import hook on a message trust has already let in."""
+        from lrd.federation.import_hook import run_hook
+
+        payload = {
+            "from": peer.agent_id,
+            "fingerprint": peer.fingerprint,
+            "trust": getattr(level, "value", str(level)),
+            "message": {
+                name: getattr(message, name)
+                for name in (
+                    "task_id",
+                    "goal",
+                    "context",
+                    "meta",
+                    "kind",
+                    "needs",
+                    "intent",
+                    "depth",
+                    "deadline",
+                    "verifier",
+                    "priority",
+                )
+            },
+        }
+        return run_hook(
+            self.config.import_hook,
+            payload,
+            timeout=self.config.import_hook_timeout,
+            env={"LRD_DATA_PATH": str(self.fleet.data_path)},
+        )
 
     def _overdue(self, message: Any) -> bool:
         """Has this message sat with its recipient past the patience limit?

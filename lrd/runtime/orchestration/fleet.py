@@ -250,7 +250,8 @@ class FleetMixin:
                 priority=task.priority,
                 kind=task.kind,
                 needs=list(task.needs),
-            )
+            ),
+            task.depth,
         )
         if not sent.success:
             return False
@@ -380,7 +381,8 @@ class FleetMixin:
                 priority=task.priority,
                 needs=list(task.needs),
                 kind=task.kind,
-            )
+            ),
+            task.depth,
         )
         if not sent.success:
             return False
@@ -413,9 +415,12 @@ class FleetMixin:
         if self._fleet is None:
             return False
         try:
-            waiting = [m.task_id for m in self._fleet.outbox() if m.local_task == task_id]
-            if not waiting:
+            mine = [m for m in self._fleet.outbox() if m.local_task == task_id]
+            if not mine:
                 return False
+            if any(m.intent == "ask" for m in mine):
+                return True  # asks are joined: answers already back are delivered on resume
+            waiting = [m.task_id for m in mine]
             fetched = self._fleet.fetch()
             peers = fetched.value if fetched.success else None
             # An answer already back means there is nothing to wait for.

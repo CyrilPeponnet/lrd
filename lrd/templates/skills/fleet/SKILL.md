@@ -52,6 +52,22 @@ lrd fleet send --peer registry --verifier "test -f report.md" --kind report \
 Inside a sandboxed run, `send` queues the work and the daemon sends it as
 this instance within seconds, to a verified peer only.
 
+## Ask several peers at once
+
+Send one `--intent ask` per peer in the same turn, each with a deadline, then
+end your turn. The task resumes **once**, when every peer has answered,
+declined or failed, or its deadline passed, with all the answers in its
+context. A peer with no answer is listed as `no answer from <peer> (<why>)`:
+say so in what you write.
+
+```bash
+lrd fleet send --peer eu-1 --intent ask --deadline 5m --needs cluster:eu-1 "Load on eu-1?"
+lrd fleet send --peer us-1 --intent ask --deadline 5m --needs cluster:us-1 "Load on us-1?"
+```
+
+`--meta key=value` carries structured context (where the request came from)
+to the peer's task. Work a peer sent you cannot be sent on to a third peer.
+
 ## After you have asked, stop
 
 You do not have to wait, and you must not write a polling loop. Once the work

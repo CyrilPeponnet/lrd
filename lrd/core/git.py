@@ -821,6 +821,19 @@ def fetch(remote: str, refspec: str, cwd: str | Path) -> tuple[bool, str]:
     return result.returncode == 0, result.stderr.strip()
 
 
+def ls_remote(remote: str, pattern: str, cwd: str | Path) -> tuple[bool, dict[str, str], str]:
+    """Refs a remote advertises under `pattern`, as ref -> object id. Returns (ok, refs, error)."""
+    result = _run_git("ls-remote", "--refs", remote, pattern, cwd=cwd, check=False)
+    if result.returncode != 0:
+        return False, {}, result.stderr.strip()
+    refs = {}
+    for line in result.stdout.splitlines():
+        oid, _, ref = line.partition("\t")
+        if ref:
+            refs[ref.strip()] = oid.strip()
+    return True, refs, ""
+
+
 def push(remote: str, refspec: str, cwd: str | Path, force: bool = False) -> tuple[bool, str]:
     """Push a refspec to a remote. Returns (ok, error)."""
     args = ["push", "--quiet"]

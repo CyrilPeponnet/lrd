@@ -661,6 +661,47 @@ it is **declined rather than failed** — costing a cycle instead of a wasted ru
 score on work that was never ours. That refusal is the channel through which a peer's
 private knowledge of itself reaches the sender.
 
+**Asking several peers at once.** A task may send one `--intent ask` to each of several
+peers in one turn. It parks, and resumes **once**, when every ask is resolved: answered,
+failed, declined with nowhere else to go, or past its `--deadline`. The resumed run gets
+every answer, and a missing one reads `no answer from <peer> (<why>)`. An answer that
+arrives after that is recorded on the task (`lrd bbs tasks show`) and resumes nothing.
+A `delegate` with a deadline, or refused with no other peer to try, ends instead of
+waiting for ever: its gate decides if it has one, otherwise it fails with the reason.
+
+```bash
+lrd fleet send --peer eu-1 --intent ask --deadline 5m --needs cluster:eu-1 \
+  --meta surface=teams --meta thread=19:abc "Load on eu-1?"
+```
+
+`--meta key=value` (at most 16 keys, 512 characters a value) reaches the peer's task
+verbatim, for a surface that wants to know where work came from. Every message counts its
+hops, and an instance refuses to send or import work beyond `max_depth` (default 1, so
+work a peer sent cannot be sent on and no loop can form).
+
+```yaml
+daemon:
+  connectors:
+    fleet:
+      remote: git@github.com:you/lrd-fleet.git
+      poll: 30
+      max_depth: 1                 # hops a piece of work may travel
+      readdress_after: 1800        # offer silent work to another peer after this long
+      import_hook: "/usr/local/bin/shape-peer-work"   # optional, see below
+      import_hook_timeout: 30
+```
+
+**The import hook** gives an instance its own say over peer work before it is queued. It
+runs after every other check (verified, trusted, needs met, depth, deadline and meta in
+limits), so it can shape or refuse work but never admit work trust refused. It reads one
+JSON object on stdin (`from`, `fingerprint`, `trust` and the `message`) and prints one:
+`{"goal": …, "context": …, "executor": …}` to rewrite any of those, `{"action": "refuse",
+"reason": …}` to decline, or nothing to accept unchanged. A hook that fails imports and
+refuses nothing; the message is offered again on the next poll. The contract is in
+`lrd/federation/import_hook.py`.
+
+An idle fleet costs one `git ls-remote` per poll: the fetch runs only when a ref moved.
+
 Design: [DESIGN.md](DESIGN.md#fleet).
 
 ### Dreaming

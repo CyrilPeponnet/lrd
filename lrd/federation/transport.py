@@ -201,16 +201,20 @@ class GitTransport(FleetTransport):
         opened = self._open()
         if not opened.success:
             return Result.fail(opened.error or "fleet unavailable")
-        ok, error = git.fetch("fleet", f"+{self.namespace}/*:{PEER_NAMESPACE}/*", self.repo)
-        # An empty fleet repo advertises no refs, which is not an error; an
-        # unreachable one is.
         unreachable = (
             "does not appear to be a git repository",
             "Repository not found",
             "not found",
         )
-        if not ok and any(marker in error for marker in unreachable):
+        # One ls-remote first: an idle fleet costs that and no fetch.
+        listed, advertised, error = git.ls_remote("fleet", f"{self.namespace}/*", self.repo)
+        if not listed and any(marker in error for marker in unreachable):
             return Result.fail(f"{UNREACHABLE}: {error}")
+        if not listed or self._mirrored() != self._as_mirrored(advertised):
+            ok, error = git.fetch("fleet", f"+{self.namespace}/*:{PEER_NAMESPACE}/*", self.repo)
+            # An empty fleet is not an error; an unreachable one is.
+            if not ok and any(marker in error for marker in unreachable):
+                return Result.fail(f"{UNREACHABLE}: {error}")
         # The remote is authoritative for our own ref too, and only we write
         # it, so adopting what it holds is safe. It recovers a wiped mirror and
         # catches up with a write made from another machine.
@@ -218,6 +222,19 @@ class GitTransport(FleetTransport):
         if remote_own and remote_own != git.resolve_ref(self.address, self.repo):
             git.update_ref(self.address, remote_own, self.repo)
         return Result.ok(None)
+
+    def _mirrored(self) -> dict[str, str]:
+        """The peer refs the mirror holds, as ref -> object id."""
+        return git.list_refs(PEER_NAMESPACE, self.repo)
+
+    def _as_mirrored(self, advertised: dict[str, str]) -> dict[str, str]:
+        """The remote's refs, renamed to where a fetch would put them."""
+        prefix = f"{self.namespace}/"
+        return {
+            f"{PEER_NAMESPACE}/{ref[len(prefix) :]}": oid
+            for ref, oid in advertised.items()
+            if ref.startswith(prefix)
+        }
 
     def own(self) -> Snapshot:
         if not self.repo.exists():

@@ -615,6 +615,16 @@ def cmd_fleet_roster(args: argparse.Namespace) -> int:
             choices=["delegate", "ask"],
             help="delegate: the answer may complete the task; ask: the answer resumes it",
         ),
+        arg(
+            "--deadline",
+            help="Stop waiting after this long (300, 90s, 5m, 2h): it resolves as no answer",
+        ),
+        arg(
+            "--meta",
+            action="append",
+            metavar="KEY=VALUE",
+            help="Structured context carried to the peer's task (repeatable)",
+        ),
     ],
 )
 def cmd_fleet_send(args: argparse.Namespace) -> int:
@@ -630,7 +640,7 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
 
     from lrd.core import outbox
     from lrd.core.console import console, escape, ok
-    from lrd.federation.fleet import FleetMessage
+    from lrd.federation.fleet import FleetMessage, deadline_in
     from lrd.federation.routing import rank
     from lrd.identity.agent import load_agent
 
@@ -641,6 +651,15 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
     agent = load_agent(Path(args.data_path) / "agent.md")
     goal = " ".join(args.goal)
     needs = _split_list(args.needs)
+    meta, bad = _parse_meta(getattr(args, "meta", None) or [])
+    if bad:
+        err(bad)
+        return 1
+    try:
+        deadline = deadline_in(getattr(args, "deadline", "") or "")
+    except ValueError as error:
+        err(f"--deadline: {error}")
+        return 1
 
     recipient = args.peer
     if not recipient:
@@ -697,6 +716,8 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
                 "needs": needs,
                 "kind": getattr(args, "kind", "") or "",
                 "intent": getattr(args, "intent", "delegate") or "delegate",
+                "meta": meta,
+                "deadline": deadline,
             },
         )
         if not queued.success:
@@ -729,13 +750,46 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
         kind=getattr(args, "kind", "") or "",
         from_id=agent.name,
         from_fingerprint=agent.fingerprint,
+        meta=meta,
+        deadline=deadline,
     )
-    sent = fleet.send(message)
+    sent = fleet.send(message, origin_depth=_task_depth(args, on_task))
     if not sent.success:
         err(sent.error or "could not send")
         return 1
     ok(f"Sent {message.task_id} to {recipient}")
     print("It is queued in your ref; the peer picks it up on its next sync.")
+    return 0
+
+
+def _parse_meta(pairs: list[str]) -> tuple[dict[str, str], str]:
+    """`--meta k=v` pairs as a map, or the reason they are refused."""
+    from lrd.federation.fleet import check_meta
+
+    meta: dict[str, str] = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            return {}, f"--meta wants KEY=VALUE, got {pair!r}"
+        meta[key.strip()] = value
+    bad = check_meta(meta)
+    return (meta, f"--meta: {bad}") if bad else (meta, "")
+
+
+def _task_depth(args: argparse.Namespace, task_id: str) -> int:
+    """How many hops the asking task has travelled: 0 outside a task or when unreadable."""
+    if not task_id:
+        return 0
+    from contextlib import suppress
+
+    from lrd.federation.bbs import BBS
+    from lrd.identity.agent import load_agent
+
+    with suppress(Exception):
+        agent = load_agent(Path(args.data_path) / "agent.md")
+        found = BBS(Path(args.data_path), agent.name, agent.fingerprint).get_task(task_id)
+        if found.success and found.value is not None:
+            return int(found.value.depth)
     return 0
 
 

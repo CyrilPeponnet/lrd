@@ -314,6 +314,8 @@ class TestBbsTasksCommands:
             # Why it ended that way, when a person ended it (a rejection)
             "reason",
             "created_at",
+            "meta",
+            "depth",
         }
         assert task["goal"] == "Fix the bug"
         assert task["state"] == "pending"

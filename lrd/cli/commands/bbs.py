@@ -677,6 +677,9 @@ def cmd_bbs_tasks_list(args: argparse.Namespace) -> int:
                         "headline": task.headline,
                         "reason": task.reason,
                         "created_at": task.created_at,
+                        # Where peer work came from, as its sender gave it.
+                        "meta": task.meta,
+                        "depth": task.depth,
                     }
                     for task in tasks
                 ],
@@ -897,6 +900,16 @@ def cmd_bbs_tasks_show(args: argparse.Namespace) -> int:
     lines += [
         f"[dim]From:[/dim]      {escape(task.submitter_id)} [dim]via {escape(task.source)} · {task.priority}[/dim]",
     ]
+    if task.depth:
+        lines.append(f"[dim]Depth:[/dim]     {task.depth} [dim](delegation hops behind it)[/dim]")
+    for key, value in sorted(task.meta.items()):
+        lines.append(f"[dim]Meta:[/dim]      {escape(key)} = {escape(value)}")
+    for mid, held in sorted(task.answers.items()):
+        late = " [dim](late answer recorded)[/dim]" if held.get("late") else ""
+        lines.append(
+            f"[dim]Answer:[/dim]    {escape(str(held.get('peer', '?')))}"
+            f" [dim]{escape(mid)}[/dim] {escape(str(held.get('status', '')))}{late}"
+        )
     executor_name = result_data.get("executor")
     if executor_name:
         evaluator_name = evaluation.get("evaluator") if evaluation else None

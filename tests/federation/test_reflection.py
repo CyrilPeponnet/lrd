@@ -28,7 +28,7 @@ class FakeFleet:
     def fetch(self) -> Result[list[Peer]]:
         return Result.ok(self._peers)
 
-    def send(self, message: FleetMessage) -> Result[str]:
+    def send(self, message: FleetMessage, origin_depth: int = 0) -> Result[str]:
         self.sent.append(message)
         self._outbox.append(message)
         return Result.ok(message.task_id)
