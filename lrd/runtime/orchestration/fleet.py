@@ -563,7 +563,7 @@ class FleetMixin:
         """
         from lrd.capabilities.skills import load_skills, usable_skills
         from lrd.core.capability import satisfied
-        from lrd.federation.fleet import build_card, offer_reach
+        from lrd.federation.fleet import GIT_BINDING, build_card, offer_reach
 
         agent = self._advertised() or self._agent
         usable, _ = usable_skills(load_skills(self.data_path / "skills", level=1), self._declared)
@@ -584,7 +584,8 @@ class FleetMixin:
         # calls the binding an open-form string, so a fleet whose substrate is
         # a git remote says so rather than inventing an HTTPS endpoint.
         remote = getattr(getattr(fleet, "config", None), "remote", "") or ""
-        ref = getattr(fleet, "own_ref", "") or ""
+        ref = getattr(fleet, "address", "") or ""
+        transport = getattr(fleet, "transport", None)
         return build_card(
             agent_id=agent.name,
             description=(agent.persona or agent.specialty or "").strip()[:400],
@@ -596,6 +597,7 @@ class FleetMixin:
             queue_depth=depth,
             ref=ref,
             url=f"{remote}#{ref}" if remote else ref,
+            binding=getattr(transport, "binding", "") or GIT_BINDING,
             # What each offer depends on being able to reach. Declared by the
             # instance that knows, so a router need not hope the submitter did.
             offer_needs=offer_reach(agent.offers),

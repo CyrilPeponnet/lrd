@@ -130,7 +130,7 @@ class FleetConnector(BaseConnector):
             ("untrusted", "grant trust with 'lrd bbs trust add <id> <fingerprint>'"),
             (
                 "unverified",
-                "its card is unsigned or the key does not match — see 'lrd fleet peers'",
+                "its card or its files are not signed by its key — see 'lrd fleet peers'",
             ),
         ):
             for agent_id in report.get(f"{kind}_from", []):

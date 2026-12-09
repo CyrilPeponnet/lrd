@@ -322,6 +322,15 @@ The design is `docs/DESIGN.md`, "Fleet".
   policy guard).
 - The agent delegates by itself (the `fleet` skill: `lrd fleet peers` /
   `fleet send`). `_reflect_on_failure` is the fallback for when nobody asked.
+- **The transport only moves trees** (`federation/transport.py`, contract in its
+  docstring). Anything that interprets a file (card, signature, message, trust)
+  belongs in `Fleet`, above it. A new backend joins `BACKENDS` in
+  `tests/federation/test_fleet_transport.py` and the `remote` fixture of
+  `test_fleet.py`, and passes both unchanged. `memory://<name>` is for tests.
+- **`Peer.verified` needs `state.sig`**, a signature over the whole tree and the
+  agent's id, as well as the card's. The remote is not trusted. A conflict on
+  write re-applies the change to what the remote holds (`Fleet._write`), so a
+  path another machine dropped stays dropped.
 
 ## Executor confinement (`daemon.sandbox`)
 

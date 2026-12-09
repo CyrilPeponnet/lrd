@@ -1,18 +1,14 @@
-"""Fleet federation over git — instance-to-instance, nothing exposed.
+"""Fleet federation: instance to instance, nothing exposed.
 
-Design: docs/DESIGN.md, "Fleet". The substrate is a git remote and only a
-git remote (a private forge repo, a bare repo over a tailnet, Radicle, a local
-bare repo for tests), so the transport is an operator's config line.
+Design: docs/DESIGN.md, "Fleet". Each agent owns exactly one tree of files
+(its card, ledger, outbox, acceptances, results, skills, procedures) and
+writes nothing else. The fleet's view is a fold over every peer's tree: an
+agent only ever publishes claims about itself.
 
-Each agent owns exactly one ref, ``refs/lrd/<agent-id>``, and writes nothing
-else. `git push` is atomic per ref and distinct refs never conflict, so there
-is no contention, no retry loop and no merge at any fleet size. The fleet's
-view is a fold over every peer's ref: an agent only ever publishes claims
-about itself.
-
-Refs live outside ``refs/heads/``, so nothing is checked out and nothing shows
-up in `git branch`. The agent's ref *is* its state — there is no second copy
-on disk to fall out of sync.
+Where the trees live is `federation/transport.py`: a git remote by default
+(one ref per agent), or any backend that meets its contract. Everything that
+gives a tree meaning is here, the same for every backend: the card and its
+signature, `state.sig` over the whole tree, and how a change is applied.
 """
 
 from __future__ import annotations
@@ -23,8 +19,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from lrd.core import git
 from lrd.core.result import Result
+from lrd.federation.transport import (
+    NO_REMOTE,
+    FleetTransport,
+    GitTransport,
+    Snapshot,
+    transport_for,
+)
 
 CARD_FILE = "card.json"
 SIG_FILE = "card.sig"
@@ -37,9 +39,13 @@ PROCEDURES = "procedures"
 ROSTER_FILE = "roster.json"
 ROSTER_SIG_FILE = "roster.sig"
 
-# Peers are fetched into their own namespace so a fetch never clobbers the ref
-# this agent writes.
-PEER_NAMESPACE = "refs/fleet"
+# A signature over the whole tree, by the agent's own key: every other file's
+# digest and the agent's id. `card.sig` covers only the card, so without this
+# anyone with write access to the remote could add a message to an agent's
+# outbox, or a result, and it would be read as that agent's. Its own SSH
+# signature namespace, so a state signature can never pass as a card's.
+STATE_SIG_FILE = "state.sig"
+STATE_NAMESPACE = "lrd-fleet-state"
 
 # A2A protocol version each published interface claims. The spec's own format
 # is major.minor ("0.3", "1.0"), and since v1.0.0 it lives on the interface
@@ -51,7 +57,7 @@ A2A_VERSION = "1.0"
 # fleet whose substrate is a git remote describe itself honestly instead of
 # inventing an HTTPS endpoint it does not serve. An instance that later goes
 # behind a host adds an interface; it does not change format.
-GIT_BINDING = "GIT+JSON"
+GIT_BINDING = GitTransport.binding
 
 # LRD's own fields, declared as an A2A extension rather than smuggled in as a
 # top-level `x-lrd` key. `AgentExtension.params` is a free-form struct and is
@@ -186,6 +192,7 @@ class Peer:
     card: dict[str, Any] = field(default_factory=dict)
     signed: bool = False  # signature verified against the key in the card
     bound: bool = False  # that key really hashes to the fingerprint claimed
+    intact: bool = False  # `state.sig` covers the whole tree, by that key, under this id
     outbox: list[FleetMessage] = field(default_factory=list)
     # Work this peer has taken on, as {task_id, local_task_id, from, ...}.
     # The sender reads these to tell "still thinking" from "never arrived":
@@ -245,12 +252,25 @@ class Peer:
 
     @property
     def verified(self) -> bool:
-        """Signed by the key it claims, and that key matches its fingerprint.
+        """Signed by the key it claims, that key matches its fingerprint, and the tree is intact.
 
-        Both halves matter: a signature proves the card was not tampered with,
-        and the binding proves the signer is the identity the trust store knows.
+        All three matter: a signature proves the card was not tampered with,
+        the binding proves the signer is the identity the trust store knows,
+        and `state.sig` proves every other file (outbox, results, procedures)
+        is what that identity published, under its own name.
         """
-        return self.signed and self.bound
+        return self.signed and self.bound and self.intact
+
+    @property
+    def unverified_reason(self) -> str:
+        """Why `verified` is false, in a few words, or "" when it is true."""
+        if not self.signed:
+            return "card is unsigned or its signature does not match"
+        if not self.bound:
+            return "key does not match its fingerprint"
+        if not self.intact:
+            return "its files are not signed by its key (tampered, or LRD older than 0.7)"
+        return ""
 
     @property
     def advertised_skills(self) -> list[dict[str, Any]]:
@@ -264,6 +284,23 @@ class Peer:
 
     def describe(self) -> str:
         return str(self.card.get("description", ""))
+
+
+def state_payload(agent_id: str, tree: dict[str, str]) -> bytes:
+    """What `state.sig` signs: the agent's id and a digest of every other file.
+
+    The id is inside, so a tree copied under another agent's name stops
+    verifying. Digests rather than contents keep the signed input small and
+    the same for any order of files.
+    """
+    import hashlib
+
+    files = {
+        path: hashlib.sha256(content.encode()).hexdigest()
+        for path, content in sorted(tree.items())
+        if path != STATE_SIG_FILE
+    }
+    return json.dumps({"agent": agent_id, "files": files}, sort_keys=True).encode()
 
 
 def card_extension(card: dict[str, Any] | None) -> dict[str, Any]:
@@ -362,6 +399,7 @@ def build_card(
     queue_depth: int = 0,
     ref: str = "",
     url: str = "",
+    binding: str = GIT_BINDING,
     offer_needs: dict[str, list[str]] | None = None,
     input_modes: list[str] | None = None,
     output_modes: list[str] | None = None,
@@ -400,7 +438,7 @@ def build_card(
         "supportedInterfaces": [
             {
                 "url": url or ref,
-                "protocolBinding": GIT_BINDING,
+                "protocolBinding": binding,
                 "protocolVersion": A2A_VERSION,
             }
         ],
@@ -437,7 +475,13 @@ def build_card(
 
 
 class Fleet:
-    """This agent's view of the fleet: its own ref, and its peers'."""
+    """This agent's view of the fleet: its own tree, and its peers'.
+
+    Everything that gives a tree meaning lives here: the card and its
+    signature, the signature over the whole tree, what each file is, and how
+    a change is applied. Where trees are stored is the transport's business
+    (`federation/transport.py`), so this class is the same for every backend.
+    """
 
     def __init__(
         self,
@@ -445,74 +489,47 @@ class Fleet:
         config: FleetConfig,
         agent_id: str,
         key_path: str | Path | None = None,
+        transport: FleetTransport | None = None,
     ):
         """Initialize.
 
         Args:
             data_path: Instance data directory.
             config: Remote, namespace and poll interval.
-            agent_id: This agent's id — the ref it owns.
-            key_path: Private key used to sign the card; unsigned without it.
+            agent_id: This agent's id, the tree it owns.
+            key_path: Private key that signs the card and the tree; unsigned without it.
+            transport: Where trees live; chosen from `config.remote` when omitted.
         """
         self.data_path = Path(data_path)
         self.config = config
         self.agent_id = agent_id
         self.key_path = Path(key_path) if key_path else None
-        #: (commit, tree) for `state()`. Keyed on the commit so it invalidates
-        #: itself when the ref moves, whoever moved it.
-        self._state_cache: tuple[str, dict[str, str]] | None = None
-
-    # --- local repository -------------------------------------------------
-
-    @property
-    def repo(self) -> Path:
-        """The local object store. Ephemeral: the remote holds the truth."""
-        return self.data_path / "workspace" / "fleet" / "repo.git"
+        self.transport = transport or transport_for(
+            config.remote, self.data_path, agent_id, config.namespace
+        )
+        #: (agent, version) → (signed, bound, intact). Three `ssh-keygen`
+        #: runs per peer per cycle otherwise, for trees that rarely change.
+        self._checked: dict[tuple[str, str], tuple[bool, bool, bool]] = {}
 
     @property
-    def own_ref(self) -> str:
-        return f"{self.config.namespace}/{self.agent_id}"
-
-    def _ensure_repo(self) -> Result[Path]:
-        if not self.config.remote:
-            return Result.fail("no fleet remote configured")
-        if not (self.repo / "HEAD").exists():
-            self.repo.parent.mkdir(parents=True, exist_ok=True)
-            if not git.init(self.repo, bare=True):
-                return Result.fail(f"could not create {self.repo}")
-        git.set_remote("fleet", self.config.remote, self.repo)
-        return Result.ok(self.repo)
+    def address(self) -> str:
+        """Where this agent's tree is, as the card names it."""
+        return self.transport.address
 
     # --- reading ----------------------------------------------------------
 
     def state(self) -> dict[str, str]:
-        """This agent's published tree: path → content.
+        """This agent's published tree: path → content, from the local mirror.
 
-        Cached against the commit the ref points at. Nine call sites read this
-        and one `sync()` cycle hits most of them, so without a cache a poll
-        streamed the same tree eight or nine times over. The key is the commit
-        rather than a timer or an explicit invalidate: a writer that forgets to
-        invalidate is a bug that shows up as stale fleet state hours later,
-        and `rev-parse` costs a fraction of streaming every blob.
-
-        Returned as a copy — callers mutate what they get back (`sync` builds
-        its next publish from `dict(self.state())`), and handing out the cached
-        object would let one caller corrupt the next one's view.
+        A copy: callers mutate what they get back.
         """
-        if not self.repo.exists():
-            return {}
-        commit = git.resolve(self.own_ref, self.repo)
-        if not commit:
-            return {}
-        if self._state_cache is None or self._state_cache[0] != commit:
-            self._state_cache = (commit, git.read_tree(self.own_ref, self.repo))
-        return dict(self._state_cache[1])
+        return dict(self.transport.own().tree)
 
     def accepted_ids(self) -> set[str]:
         """Peer task ids this agent has already taken on.
 
-        The record lives in git rather than in the workspace, so a wiped
-        workspace cannot cause a peer's task to be imported twice.
+        The record lives in the published tree rather than in the workspace,
+        so a wiped workspace cannot cause a peer's task to be imported twice.
         """
         return {Path(path).stem for path in self.state() if path.startswith(f"{ACCEPTED}/")}
 
@@ -525,59 +542,28 @@ class Fleet:
             return {}
 
     def fetch(self) -> Result[list[Peer]]:
-        """Fetch every peer ref, then read them. Outbound only.
+        """Refresh every tree from the remote, then read the peers. Outbound only.
 
-        In a confined run, only read them: the fleet repository is the
-        daemon's to write, and its sync keeps the refs current.
+        In a confined run, only read them: the mirror is the daemon's to
+        write, and its sync keeps it current.
         """
         from lrd.core import outbox
 
         if outbox.confined():
-            return Result.ok(self.peers() if self.repo.exists() else [])
-        opened = self._ensure_repo()
-        if not opened.success:
-            return Result.fail(opened.error or "fleet unavailable")
-
-        ok, error = git.fetch("fleet", f"+{self.config.namespace}/*:{PEER_NAMESPACE}/*", self.repo)
-        # An empty fleet repo advertises no refs, which is not an error; an
-        # unreachable one is.
-        unreachable = (
-            "does not appear to be a git repository",
-            "Repository not found",
-            "not found",
-        )
-        if not ok and any(marker in error for marker in unreachable):
-            return Result.fail(f"fleet remote unreachable: {error}")
-        self._adopt_own_ref()
+            return Result.ok(self.peers())
+        refreshed = self.transport.refresh()
+        if not refreshed.success:
+            return Result.fail(refreshed.error or "fleet unavailable")
         return Result.ok(self.peers())
 
-    def _adopt_own_ref(self) -> None:
-        """Recover this agent's own ref after a workspace wipe.
-
-        The remote is authoritative for every ref including ours, and only we
-        write it, so adopting it is safe — and it is what lets the local object
-        store be ephemeral.
-        """
-        if git.resolve_ref(self.own_ref, self.repo):
-            return
-        mine = git.resolve_ref(f"{PEER_NAMESPACE}/{self.agent_id}", self.repo)
-        if mine:
-            git.update_ref(self.own_ref, mine, self.repo)
-
     def peers(self) -> list[Peer]:
-        """Peers already fetched, verified and read from local refs."""
-        if not self.repo.exists():
-            return []
-        peers = []
-        for ref, _ in sorted(git.list_refs(PEER_NAMESPACE, self.repo).items()):
-            agent_id = ref.rsplit("/", 1)[-1]
-            if agent_id == self.agent_id:
-                continue
-            peers.append(self._read_peer(agent_id, ref))
-        return peers
+        """Peers in the local mirror, read and verified. Never the network."""
+        return [
+            self._read_peer(agent_id, snap) for agent_id, snap in self.transport.peers().items()
+        ]
 
-    def _read_peer(self, agent_id: str, ref: str) -> Peer:
-        tree = git.read_tree(ref, self.repo)
+    def _read_peer(self, agent_id: str, snap: Snapshot) -> Peer:
+        tree = snap.tree
         peer = Peer(agent_id=agent_id)
 
         try:
@@ -585,14 +571,17 @@ class Fleet:
         except (json.JSONDecodeError, TypeError, ValueError):
             return peer  # unreadable card: unverified, no messages trusted
 
-        peer.signed, peer.bound = self._check_card(
-            tree.get(CARD_FILE, ""), tree.get(SIG_FILE, ""), peer
-        )
+        key = (agent_id, snap.version)
+        if key not in self._checked or not snap.version:
+            signed, bound = self._check_card(tree.get(CARD_FILE, ""), tree.get(SIG_FILE, ""), peer)
+            intact = signed and bound and self._check_state(agent_id, tree, peer.public_key)
+            self._checked[key] = (signed, bound, intact)
+        peer.signed, peer.bound, peer.intact = self._checked[key]
 
-        # Evidence sits outside the signature on purpose: it changes with every
-        # task, and re-signing the card that often would defeat the byte
-        # comparison that keeps the ref from growing. It is a claim either way
-        # — the signature never made a peer's self-report true.
+        # The ledger sits outside the card's signature on purpose: it changes
+        # with every task, and re-signing the card that often would defeat the
+        # byte comparison that keeps the card stable. `state.sig` covers it.
+        # It is a claim either way: a signature never made a self-report true.
         try:
             parsed = json.loads(tree.get(LEDGER_FILE, ""))
             peer.ledger = parsed if isinstance(parsed, dict) else {}
@@ -622,7 +611,7 @@ class Fleet:
 
     @staticmethod
     def _check_card(card_raw: str, signature: str, peer: Peer) -> tuple[bool, bool]:
-        """(signed, bound) — see Peer.verified for why both are needed."""
+        """(signed, bound): see Peer.verified for why both are needed."""
         from lrd.identity.signing import fingerprint_of_public_key, verify_signature
 
         public_key, claimed = peer.public_key, peer.fingerprint
@@ -634,6 +623,24 @@ class Fleet:
         except Exception:
             signed = False
         return signed, bound
+
+    @staticmethod
+    def _check_state(agent_id: str, tree: dict[str, str], public_key: str) -> bool:
+        """Whether `state.sig` covers this exact tree, under this agent's name."""
+        from lrd.identity.signing import verify_signature
+
+        signature = tree.get(STATE_SIG_FILE, "")
+        if not signature:
+            return False
+        try:
+            return verify_signature(
+                state_payload(agent_id, tree),
+                signature.encode(),
+                public_key,
+                namespace=STATE_NAMESPACE,
+            )
+        except Exception:
+            return False
 
     # --- writing ----------------------------------------------------------
 
@@ -649,7 +656,7 @@ class Fleet:
         procedures: dict[str, str] | None = None,
         extra: dict[str, str] | None = None,
     ) -> Result[str]:
-        """Add to this agent's ref and push it. One commit, one push.
+        """Apply a change to this agent's tree and publish it. One write.
 
         Args:
             card: Replaces the published card (re-signed).
@@ -659,7 +666,7 @@ class Fleet:
                 `from` names the sender, as in an acceptance. Published so the
                 sender can re-address the work rather than wait for it.
             results: Outcomes for peers' work.
-            drop: Repo-relative paths to remove (pruning consumed messages).
+            drop: Tree paths to remove (pruning consumed messages).
             skills: Skills to publish, as path → content under ``skills/``.
             procedures: Reusable knowledge to publish, as id → content under
                 ``procedures/``. Replaces what was there, so a retracted
@@ -667,44 +674,41 @@ class Fleet:
             extra: Verbatim path → content, for authority documents.
 
         Returns:
-            The new commit id.
+            The new version.
         """
-        opened = self._ensure_repo()
-        if not opened.success:
-            return Result.fail(opened.error or "fleet unavailable")
+        card_text = json.dumps(card, indent=2, sort_keys=True) if card is not None else None
+        card_sig = self._sign(card_text) if card_text is not None else ""
 
-        files = dict(self.state())
-        if card is not None:
-            files[CARD_FILE] = json.dumps(card, indent=2, sort_keys=True)
-            signature = self._sign(files[CARD_FILE])
-            if signature:
-                files[SIG_FILE] = signature
-            else:
-                files.pop(SIG_FILE, None)  # never leave a stale signature
-        for message in outbox or []:
-            files[f"{OUTBOX}/{message.task_id}.json"] = json.dumps(message.to_dict(), indent=2)
-        for record in accepted or []:
-            files[f"{ACCEPTED}/{record['task_id']}.json"] = json.dumps(record, indent=2)
-        for record in declined or []:
-            files[f"{DECLINED}/{record['task_id']}.json"] = json.dumps(record, indent=2)
-        for result in results or []:
-            files[f"{RESULTS}/{result.task_id}.json"] = json.dumps(result.to_dict(), indent=2)
-        for path, content in (skills or {}).items():
-            files[path if path.startswith(f"{SKILLS}/") else f"{SKILLS}/{path}"] = content
-        if procedures is not None:
-            # Replaced wholesale, not merged: a procedure the instance has
-            # retracted or renamed must stop being offered to the fleet, and
-            # a merge would leave the old copy on the wire for ever.
-            files = {k: v for k, v in files.items() if not k.startswith(f"{PROCEDURES}/")}
-            for name, content in procedures.items():
-                key = name if name.startswith(f"{PROCEDURES}/") else f"{PROCEDURES}/{name}"
-                files[key] = content
-        files.update(extra or {})
-        for path in drop or []:
-            files.pop(path, None)
-
-        if not files:
-            return Result.fail("nothing to publish")
+        def apply(base: dict[str, str]) -> dict[str, str]:
+            files = dict(base)
+            if card_text is not None:
+                files[CARD_FILE] = card_text
+                if card_sig:
+                    files[SIG_FILE] = card_sig
+                else:
+                    files.pop(SIG_FILE, None)  # never leave a stale signature
+            for message in outbox or []:
+                files[f"{OUTBOX}/{message.task_id}.json"] = json.dumps(message.to_dict(), indent=2)
+            for record in accepted or []:
+                files[f"{ACCEPTED}/{record['task_id']}.json"] = json.dumps(record, indent=2)
+            for record in declined or []:
+                files[f"{DECLINED}/{record['task_id']}.json"] = json.dumps(record, indent=2)
+            for result in results or []:
+                files[f"{RESULTS}/{result.task_id}.json"] = json.dumps(result.to_dict(), indent=2)
+            for path, content in (skills or {}).items():
+                files[path if path.startswith(f"{SKILLS}/") else f"{SKILLS}/{path}"] = content
+            if procedures is not None:
+                # Replaced wholesale, not merged: a procedure the instance has
+                # retracted or renamed must stop being offered to the fleet,
+                # and a merge would leave the old copy on the wire for ever.
+                files = {k: v for k, v in files.items() if not k.startswith(f"{PROCEDURES}/")}
+                for name, content in procedures.items():
+                    key = name if name.startswith(f"{PROCEDURES}/") else f"{PROCEDURES}/{name}"
+                    files[key] = content
+            files.update(extra or {})
+            for path in drop or []:
+                files.pop(path, None)
+            return files
 
         changed = []
         if card is not None:
@@ -722,34 +726,52 @@ class Fleet:
             changed.append("roster" if ROSTER_FILE in extra else "state")
         if drop:
             changed.append(f"pruned {len(drop)}")
-        return self._commit_and_push(files, ", ".join(changed))
+        return self._write(apply, ", ".join(changed))
 
-    def _commit_and_push(
-        self, files: dict[str, str], summary: str = "", retried: bool = False
-    ) -> Result[str]:
-        tree = git.write_tree(files, self.repo)
-        parent = git.resolve_ref(self.own_ref, self.repo)
-        message = f"fleet: {summary}" if summary else f"fleet: {self.agent_id}"
-        commit = git.commit_tree(tree, message, self.repo, parent=parent)
-        if not commit:
-            return Result.fail("could not commit fleet state")
-        git.update_ref(self.own_ref, commit, self.repo)
+    def _write(self, apply: Any, summary: str) -> Result[str]:
+        """Apply `apply` to the tree the remote holds, seal it, and write it.
 
-        ok, error = git.push("fleet", f"{self.own_ref}:{self.own_ref}", self.repo)
-        if ok:
-            return Result.ok(commit)
-        if retried:
-            return Result.fail(f"fleet push rejected: {error}")
-        # Only this agent writes this ref, so a rejection means our local copy
-        # is behind (a wiped workspace, a second machine). Re-read and re-apply.
-        merged = dict(files)
-        git.fetch("fleet", f"+{self.own_ref}:{PEER_NAMESPACE}/{self.agent_id}", self.repo)
-        remote = git.resolve_ref(f"{PEER_NAMESPACE}/{self.agent_id}", self.repo)
-        if not remote:
-            return Result.fail(f"fleet push rejected: {error}")
-        git.update_ref(self.own_ref, remote, self.repo)
-        merged = {**git.read_tree(self.own_ref, self.repo), **files}
-        return self._commit_and_push(merged, summary, retried=True)
+        Only this agent writes its tree, so a conflict means the mirror is
+        behind (a wiped workspace, a second machine). The change is then
+        re-applied to what the remote holds, which keeps a `drop` dropped,
+        rather than overlaying the whole stale tree on it.
+        """
+        if not self.config.remote:
+            return Result.fail(NO_REMOTE)
+        written = None
+        for attempt in range(2):
+            if attempt:
+                refreshed = self.transport.refresh()
+                if not refreshed.success:
+                    return Result.fail(refreshed.error or "fleet unavailable")
+            base = self.transport.own()
+            files = apply(base.tree)
+            files.pop(STATE_SIG_FILE, None)
+            if not files:
+                return Result.fail("nothing to publish")
+            self._seal(files)
+            written = self.transport.write_own(files, base.version, summary)
+            if written.ok:
+                return Result.ok(written.version)
+            if not written.conflict:
+                break
+        error = written.error if written else ""
+        return Result.fail(
+            f"fleet push rejected: {error}" if written and written.conflict else error
+        )
+
+    def _seal(self, files: dict[str, str]) -> None:
+        """Sign the whole tree, so no file in it can be changed or moved unnoticed."""
+        if not self.key_path or not self.key_path.exists():
+            return  # unsigned: peers will not act on it
+        from lrd.identity.signing import sign_data
+
+        try:
+            files[STATE_SIG_FILE] = sign_data(
+                state_payload(self.agent_id, files), self.key_path, namespace=STATE_NAMESPACE
+            ).decode()
+        except Exception:
+            files.pop(STATE_SIG_FILE, None)
 
     def _sign(self, payload: str) -> str:
         if not self.key_path or not self.key_path.exists():

@@ -458,7 +458,7 @@ class TestLedgerIsCheckedAgainstItsOwnResults:
 
 
 class TestStateIsCachedByCommit:
-    """`state()` is read nine times and one sync cycle hits most of them.
+    """The git transport's `own()` is read nine times and one sync cycle hits most of them.
 
     Cached against the commit rather than a timer or an explicit invalidate:
     a writer that forgets to invalidate produces stale fleet state hours
@@ -472,7 +472,7 @@ class TestStateIsCachedByCommit:
         from lrd.federation.fleet import Fleet, FleetConfig
 
         fleet = Fleet(root, FleetConfig(remote=str(root / "remote.git")), "a-01")
-        repo = fleet.repo
+        repo = fleet.transport.repo
         repo.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
         return fleet
@@ -482,10 +482,11 @@ class TestStateIsCachedByCommit:
         """Write a tree and move the ref, the way `Fleet.publish` does."""
         from lrd.core import git
 
-        parent = git.resolve(fleet.own_ref, fleet.repo)
-        tree = git.write_tree(files, fleet.repo)
-        commit = git.commit_tree(tree, "publish", fleet.repo, parent=parent)
-        assert git.update_ref(fleet.own_ref, commit, fleet.repo)
+        repo, ref = fleet.transport.repo, fleet.address
+        parent = git.resolve(ref, repo)
+        tree = git.write_tree(files, repo)
+        commit = git.commit_tree(tree, "publish", repo, parent=parent)
+        assert git.update_ref(ref, commit, repo)
 
     def test_a_second_read_does_not_hit_git_again(self, temp_dir: Path, monkeypatch) -> None:
         from lrd.core import git

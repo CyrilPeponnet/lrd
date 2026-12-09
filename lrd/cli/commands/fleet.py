@@ -455,9 +455,8 @@ def cmd_fleet_peers(args: argparse.Namespace) -> int:
     for peer in peers:
         if not peer.verified:
             console.print(
-                f"[warn]![/warn] [info]{escape(peer.agent_id)}[/info]: card is not verified"
-                f" ({'unsigned' if not peer.signed else 'key does not match its fingerprint'})"
-                " — nothing from it is queued"
+                f"[warn]![/warn] [info]{escape(peer.agent_id)}[/info]: not verified"
+                f" ({peer.unverified_reason}) — nothing from it is queued"
             )
     return 0
 

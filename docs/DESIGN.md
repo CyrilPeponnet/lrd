@@ -222,7 +222,27 @@ that work needing a credential (`env:`) is never delegated.
 
 ## Fleet
 
-Instances federate over a plain git remote, with no server and no port:
+Instances federate over a plain git remote by default, with no server and no
+port. Each instance owns one tree of files (card, ledger, outbox, acceptances,
+results, procedures) and writes nothing else; the fleet's view is a fold over
+every peer's tree.
+
+- **Transport.** Where the trees live is one interface,
+  `federation/transport.py`: read every tree into a local mirror (`refresh`),
+  read the mirror (`own`, `peers`, never the network), and replace one's own
+  tree if the remote still holds the version last read (`write_own`). Git is
+  the default backend (one ref per agent outside `refs/heads/`); an in-memory
+  one runs the whole protocol in tests. Cards, signatures, trust and
+  delegation sit above the interface and are the same on every backend, and
+  one contract suite (`tests/federation/test_fleet_transport.py`) runs against
+  each. An S3 or NATS JetStream backend is one object or KV key per agent with
+  a conditional write.
+- **Integrity.** The card is signed, and so is the whole tree: `state.sig` is
+  the agent's signature over every other file's digest and its own id. A
+  message planted in an agent's outbox, an edited result, or a tree copied
+  under another name stops verifying, and nothing from an unverified peer is
+  acted on. So the remote, and whoever can write to it, is not trusted. What
+  signing cannot stop is a tree replaced by an older one the same agent signed.
 
 - **Cards.** Each instance publishes a signed A2A AgentCard listing its
   **offers**, meaning what may be sent to it, declared in `agent.md`. Offers are
