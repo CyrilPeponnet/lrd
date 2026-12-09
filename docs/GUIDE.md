@@ -668,6 +668,10 @@ every answer, and a missing one reads `no answer from <peer> (<why>)`. An answer
 arrives after that is recorded on the task (`lrd bbs tasks show`) and resumes nothing.
 A `delegate` with a deadline, or refused with no other peer to try, ends instead of
 waiting for ever: its gate decides if it has one, otherwise it fails with the reason.
+Nothing resolves while the run that sent the work is still going: a deadline that passes
+mid-run is settled when the task parks, and an answer that lands before then still counts.
+One limit: a task should wait on peers or on a person, not both. A person's answer
+(`lrd answer`) resumes the task at once, without waiting for its open asks.
 
 ```bash
 lrd fleet send --peer eu-1 --intent ask --deadline 5m --needs cluster:eu-1 \
@@ -697,7 +701,9 @@ limits), so it can shape or refuse work but never admit work trust refused. It r
 JSON object on stdin (`from`, `fingerprint`, `trust` and the `message`) and prints one:
 `{"goal": …, "context": …, "executor": …}` to rewrite any of those, `{"action": "refuse",
 "reason": …}` to decline, or nothing to accept unchanged. A hook that fails imports and
-refuses nothing; the message is offered again on the next poll. The contract is in
+refuses nothing; the message is offered again on the next poll, and the daemon prints
+the error once. A hook past its timeout is killed with everything it started. A refused
+message is not shown to the hook again. The contract is in
 `lrd/federation/import_hook.py`.
 
 An idle fleet costs one `git ls-remote` per poll: the fetch runs only when a ref moved.

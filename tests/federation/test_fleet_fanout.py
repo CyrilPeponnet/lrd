@@ -468,3 +468,168 @@ class TestIdleRefresh:
         peers = coord.fleet.fetch().value or []
         assert len(fetches) == 1
         assert next(p for p in peers if p.agent_id == "bob").verified
+
+
+class TestEdges:
+    def test_a_failed_publish_after_a_join_does_not_re_park_the_task(
+        self, fleet4: dict[str, Instance], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from lrd.core.result import Result
+        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
+
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        task = running_task(coord)
+        (only,) = fan_out(coord, task, ["bob"])
+        bob.connector.sync()
+        finish_imported(bob, "bob: 0.7")
+
+        real = coord.fleet.publish
+        monkeypatch.setattr(coord.fleet, "publish", lambda **kw: Result.fail("push rejected"))
+        report = coord.connector.sync()
+        assert report["closed"] == 1 and "push rejected" in report["errors"]
+        assert [m.task_id for m in coord.fleet.outbox()] == [only]  # the drop did not land
+
+        daemon = AgentDaemon(coord.data_path, DaemonConfig())
+        daemon._fleet, daemon._bbs = coord.fleet, coord.bbs
+        assert coord.bbs.claim_task(task.task_id).success  # the resumed run
+        assert daemon._handed_to_peer(task.task_id) is False  # its ask was answered already
+
+        monkeypatch.setattr(coord.fleet, "publish", real)
+        coord.connector.sync()
+        assert coord.fleet.outbox() == []
+
+    def test_a_low_or_unreadable_depth_cannot_get_under_the_cap(self) -> None:
+        def depth(value: object) -> int:
+            return FleetMessage.from_dict(
+                {"task_id": "t", "to": "b", "goal": "g", "depth": value}
+            ).depth
+
+        assert depth(0) == 1 and depth(-5) == 1
+        assert depth(float("inf")) > 10 and depth(None) > 10
+
+    def test_a_bad_file_in_a_peers_outbox_skips_only_that_file(
+        self, fleet4: dict[str, Instance]
+    ) -> None:
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        assert coord.fleet.send(FleetMessage(task_id="good-1", to="bob", goal="x")).success
+        assert coord.fleet.publish(
+            outbox=coord.fleet.outbox(),
+            extra={
+                "outbox/list.json": "[1, 2]",
+                "outbox/inf.json": '{"task_id": "inf-1", "to": "bob", "goal": "g", "depth": Infinity}',
+            },
+        ).success
+        report = bob.connector.sync()
+        assert report["imported"] == 1, report
+        assert [t.goal for t in bob.bbs.get_all_tasks()] == ["x"]
+
+    def test_a_delegate_past_its_deadline_waits_for_its_run_to_park(
+        self, fleet4: dict[str, Instance], after_deadline
+    ) -> None:
+        coord, dave = fleet4["coord"], fleet4["dave"]
+        task = running_task(coord, "Restart the ingester on dave")
+        assert coord.fleet.send(
+            FleetMessage(
+                task_id=task.task_id, to="dave", goal="Restart", deadline=deadline_in("5m")
+            )
+        ).success
+        dave.connector.sync()
+        after_deadline()
+        assert coord.connector.sync()["closed"] == 0
+        assert coord.bbs.get_task(task.task_id).value.state is TaskState.RUNNING
+
+        coord.bbs.park_for_peer(task.task_id)
+        assert coord.connector.sync()["closed"] == 1
+        assert coord.bbs.get_task(task.task_id).value.state is TaskState.FAILED
+
+    def test_an_answer_before_the_join_beats_a_recorded_timeout(
+        self, fleet4: dict[str, Instance], after_deadline
+    ) -> None:
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        task = running_task(coord)
+        assert coord.fleet.send(
+            FleetMessage(
+                task_id=task.task_id,
+                to="bob",
+                goal="load?",
+                intent="ask",
+                deadline=deadline_in("5m"),
+            )
+        ).success
+        bob.connector.sync()
+        after_deadline()
+        coord.connector.sync()  # still running: the timeout is held, nothing joins
+        assert coord.bbs.get_task(task.task_id).value.answers[task.task_id]["status"] == "timeout"
+
+        finish_imported(bob, "bob: 0.4")
+        coord.connector.sync()
+        assert coord.bbs.get_task(task.task_id).value.answers[task.task_id]["status"] == "answered"
+        coord.bbs.park_for_peer(task.task_id)
+        assert coord.connector.sync()["closed"] == 1
+        back = coord.bbs.get_task(task.task_id).value
+        assert "bob: 0.4" in back.context and "timeout" not in back.context
+        assert not any(k.startswith(f"{EXPIRED}/") for k in coord.fleet.state())
+
+    def test_asks_of_a_finished_task_are_dropped(self, fleet4: dict[str, Instance]) -> None:
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        task = running_task(coord)
+        assert coord.fleet.send(
+            FleetMessage(task_id=task.task_id, to="bob", goal="load?", intent="ask")
+        ).success
+        bob.connector.sync()
+        assert coord.bbs.complete_task(task.task_id, outcome="success", summary="did it").success
+        coord.connector.sync()
+        assert coord.fleet.outbox() == []  # nobody is left to read the answer
+
+    def test_an_ask_with_no_task_stays_until_it_is_answered(
+        self, fleet4: dict[str, Instance]
+    ) -> None:
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        assert coord.fleet.send(
+            FleetMessage(task_id="coord-1234", to="bob", goal="load?", intent="ask")
+        ).success
+        coord.connector.sync()
+        assert [m.task_id for m in coord.fleet.outbox()] == ["coord-1234"]
+        assert bob.connector.sync()["imported"] == 1
+        finish_imported(bob, "bob: 0.1")
+        coord.connector.sync()
+        assert coord.fleet.outbox() == []
+        assert coord.fleet.answer_for("coord-1234").summary == "bob: 0.1"
+
+    def test_a_refusing_hook_is_asked_once(
+        self, tmp_path: Path, fleet4: dict[str, Instance]
+    ) -> None:
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        calls = tmp_path / "calls"
+        bob.connector.config.import_hook = write_hook(
+            tmp_path,
+            f"open({str(calls)!r}, 'a').write('x')\n"
+            "print(json.dumps({'action': 'refuse', 'reason': 'no'}))\n",
+        )
+        assert coord.fleet.send(FleetMessage(task_id="r1", to="bob", goal="x")).success
+        for _ in range(3):
+            bob.connector.sync()
+        assert calls.read_text() == "x"
+
+    def test_a_hook_that_hangs_is_killed_with_what_it_started(self, tmp_path: Path) -> None:
+        import time
+
+        from lrd.federation.import_hook import run_hook
+
+        script = tmp_path / "slow.sh"
+        script.write_text("#!/bin/sh\nsleep 30 &\nsleep 30\n")
+        script.chmod(0o755)
+        started = time.monotonic()
+        verdict = run_hook(str(script), {}, timeout=0.5)
+        assert verdict.action == "error" and "timed out" in verdict.reason
+        assert time.monotonic() - started < 5
+
+    def test_hook_errors_are_said_once_in_daemon_mode(self, capsys) -> None:
+        from lrd.federation.connectors.fleet import FleetConnector
+
+        announced: set[str] = set()
+        report = {"errors": ["m1: import_hook exited 3: boom"]}
+        FleetConnector._announce(report, announced)
+        FleetConnector._announce(report, announced)
+        out = capsys.readouterr()
+        assert (out.out + out.err).count("import_hook exited 3") == 1

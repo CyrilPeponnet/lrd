@@ -415,7 +415,15 @@ class FleetMixin:
         if self._fleet is None:
             return False
         try:
-            mine = [m for m in self._fleet.outbox() if m.local_task == task_id]
+            found = self._bbs.get_task(task_id) if self._bbs else None
+            resumed = (
+                set(found.value.exchanges) if found and found.success and found.value else set()
+            )
+            mine = [
+                m
+                for m in self._fleet.outbox()
+                if m.local_task == task_id and m.task_id not in resumed
+            ]
             if not mine:
                 return False
             if any(m.intent == "ask" for m in mine):

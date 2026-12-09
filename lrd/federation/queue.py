@@ -796,6 +796,9 @@ class TaskQueue:
 
         def change(task: Task) -> str:
             held = task.answers.get(exchange)
+            late_real = status in ("answered", "failed") and exchange not in task.exchanges
+            if held is not None and late_real and held.get("status") == "timeout":
+                held = None  # the answer came before the join: it beats the clock
             if held is not None:
                 if (
                     exchange in task.exchanges

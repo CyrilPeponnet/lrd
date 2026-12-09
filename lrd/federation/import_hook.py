@@ -27,9 +27,11 @@ sender acts on.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
+import signal
 import subprocess
 from dataclasses import dataclass
 from typing import Any
@@ -60,23 +62,28 @@ def run_hook(
     if not argv:
         return HookVerdict("error", reason="import_hook is empty")
     try:
-        done = subprocess.run(
+        child = subprocess.Popen(
             argv,
-            input=json.dumps(payload),
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             env={**os.environ, **(env or {})},
-            check=False,
+            start_new_session=True,  # its own group, so a timeout kills what it started too
         )
-    except subprocess.TimeoutExpired:
-        return HookVerdict("error", reason=f"import_hook timed out after {timeout:g}s")
     except OSError as error:
         return HookVerdict("error", reason=f"import_hook could not run: {error}")
-    if done.returncode != 0:
-        tail = (done.stderr or done.stdout).strip()[-300:]
-        return HookVerdict("error", reason=f"import_hook exited {done.returncode}: {tail}")
-    return parse_verdict(done.stdout)
+    try:
+        stdout, stderr = child.communicate(json.dumps(payload), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(child.pid, signal.SIGKILL)
+        child.communicate()
+        return HookVerdict("error", reason=f"import_hook timed out after {timeout:g}s")
+    if child.returncode != 0:
+        tail = (stderr or stdout).strip()[-300:]
+        return HookVerdict("error", reason=f"import_hook exited {child.returncode}: {tail}")
+    return parse_verdict(stdout)
 
 
 def parse_verdict(stdout: str) -> HookVerdict:

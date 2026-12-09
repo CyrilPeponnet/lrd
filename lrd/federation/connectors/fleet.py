@@ -64,6 +64,9 @@ class FleetConnectorConfig(ConnectorConfig):
 #: How long an expired ask is watched for a late answer.
 LATE_WINDOW = 86400.0
 
+#: Task states nothing resumes from.
+_ENDED = ("completed", "failed", "rejected")
+
 
 @dataclass
 class Closing:
@@ -161,8 +164,12 @@ class FleetConnector(BaseConnector):
     @staticmethod
     def _announce(report: dict[str, Any], announced: set[str]) -> None:
         """Say who is being ignored, the first time each peer is."""
-        from lrd.core.console import console
+        from lrd.core.console import console, warn
 
+        for error in report.get("errors", []):
+            if (mark := f"error:{error}") not in announced:
+                announced.add(mark)
+                warn(f"fleet: {error}")
         for kind, hint in (
             ("untrusted", "grant trust with 'lrd bbs trust add <id> <fingerprint>'"),
             (
@@ -269,6 +276,9 @@ class FleetConnector(BaseConnector):
 
                 refusal = self._refusal(message)
                 verdict = None
+                if not refusal and self.config.import_hook and message.task_id in refused:
+                    report["declined"] += 1
+                    continue  # refused already: the hook is not asked twice
                 if not refusal and self.config.import_hook:
                     verdict = self._hook(peer, level, message)
                     if verdict.action == "error":
@@ -496,8 +506,14 @@ class FleetConnector(BaseConnector):
             resolution = self._resolution(message, answers, declines, moved)
             if message.intent == "ask":
                 if task is None:
+                    if resolution:  # no task to resume; the answer stays in the peer's results/
+                        closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
                     continue
-                if resolution and message.task_id not in task.answers:
+                held = task.answers.get(message.task_id, {})
+                fresh = not held or (
+                    held.get("status") == "timeout" and resolution and resolution[1] != "timeout"
+                )
+                if resolution and fresh:
                     self.bbs.record_peer_answer(
                         local_id, message.task_id, *resolution, question=message.goal
                     )
@@ -518,8 +534,12 @@ class FleetConnector(BaseConnector):
             if not joined.success or joined.value is None:
                 found = self.bbs.get_task(local_id)
                 task = found.value if found.success else None
-                if task is not None and all(m.task_id in task.exchanges for m in messages):
-                    # Resumed before the join existed: nothing left to wait for.
+                if (
+                    task is None
+                    or task.state.value in _ENDED
+                    or all(m.task_id in task.exchanges for m in messages)
+                ):
+                    # Already resumed, or the task is over: nothing waits for these.
                     closing.drop += [f"{OUTBOX}/{m.task_id}.json" for m in messages]
                 continue
             closing.closed += 1
@@ -592,8 +612,8 @@ class FleetConnector(BaseConnector):
         """A `delegate` refused with nowhere else to go, or past its deadline."""
         from lrd.federation.queue import TaskState
 
-        if task.state not in (TaskState.AWAITING_PEER, TaskState.RUNNING):
-            return False
+        if task.state is not TaskState.AWAITING_PEER:
+            return False  # a run still going may yet do the work itself; wait for it to park
         why = f"no answer from {peer_id} ({status}: {text})"
         if task.verifier:
             # Its own gate decides whether this instance can finish it after all.

@@ -229,10 +229,10 @@ class FleetMessage:
     def from_dict(cls, data: dict[str, Any]) -> FleetMessage:
         known = cls.__dataclass_fields__
         message = cls(**{k: v for k, v in data.items() if k in known})
-        # A peer's file is input: a bad depth reads as over any cap, never as 0.
+        # A peer's file is input: an unreadable depth is over any cap, a low one is 1.
         try:
-            message.depth = int(message.depth)
-        except (TypeError, ValueError):
+            message.depth = max(int(message.depth), 1)
+        except (TypeError, ValueError, OverflowError):
             message.depth = 1_000_000
         message.deadline = str(message.deadline or "")
         return message
@@ -668,16 +668,19 @@ class Fleet:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            if path.startswith(f"{OUTBOX}/"):
-                peer.outbox.append(FleetMessage.from_dict(data))
-            elif path.startswith(f"{ACCEPTED}/"):
-                if isinstance(data, dict):
+            if not isinstance(data, dict):
+                continue  # a peer's file is input: one bad file must not stop the fleet loop
+            try:
+                if path.startswith(f"{OUTBOX}/"):
+                    peer.outbox.append(FleetMessage.from_dict(data))
+                elif path.startswith(f"{ACCEPTED}/"):
                     peer.accepted.append(data)
-            elif path.startswith(f"{DECLINED}/"):
-                if isinstance(data, dict):
+                elif path.startswith(f"{DECLINED}/"):
                     peer.declines.append(data)
-            elif path.startswith(f"{RESULTS}/"):
-                peer.results.append(FleetResult.from_dict(data))
+                elif path.startswith(f"{RESULTS}/"):
+                    peer.results.append(FleetResult.from_dict(data))
+            except (TypeError, ValueError, OverflowError):
+                continue
         peer.skills = {p: c for p, c in tree.items() if p.startswith(f"{SKILLS}/")}
         peer.procedures = {p: c for p, c in tree.items() if p.startswith(f"{PROCEDURES}/")}
         peer.roster = tree.get(ROSTER_FILE, "")
