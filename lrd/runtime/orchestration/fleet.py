@@ -152,6 +152,11 @@ class FleetMixin:
         """
         if not (self._fleet and self._agent):
             return False
+        # Handed over once already: what is left of the job belongs here.
+        found = self._bbs.get_task(task.task_id) if self._bbs else None
+        board = found.value if found is not None and found.success else None
+        if board is not None and "delegate" in board.fleet_sent.values():
+            return False
 
         # A run that produced *something* is still a failure if the something
         # was not what was asked for. The interesting case is exactly that:
@@ -237,12 +242,12 @@ class FleetMixin:
         if not chosen:
             return False
 
+        message_id = self._exchange_id(task.task_id)
         sent = self._fleet.send(
             FleetMessage(
-                # The local task's own id: `_close_delegated` completes by it,
-                # so anything else means the peer's answer arrives for a task
-                # this instance has never heard of.
-                task_id=task.task_id,
+                # The answer is matched back to this task by the message id.
+                task_id=message_id,
+                on_task=task.task_id if message_id != task.task_id else "",
                 to=chosen,
                 goal=task.goal,
                 context=f"{task.context}\n\nAsked by {self._agent.name}, which could not: {cause}".strip(),
@@ -255,6 +260,10 @@ class FleetMixin:
         )
         if not sent.success:
             return False
+        if self._bbs is not None:
+            # Parked like every hand-off: it holds no slot, and `settle` moves it on.
+            self._bbs.note_sent(task.task_id, message_id, "delegate")
+            self._bbs.park_for_peer(task.task_id)
         from lrd.core.console import console, escape
 
         console.print(
@@ -395,6 +404,7 @@ class FleetMixin:
         # `requeue_running_tasks` on the next daemon start. The same reasoning
         # as the post-execution park; this is just the other way work leaves.
         if self._bbs is not None:
+            self._bbs.note_sent(task.task_id, task.task_id, "delegate")
             self._bbs.park_for_peer(task.task_id)
         console.print(
             f"  [accent]→ delegated to {escape(chosen)}[/accent] [dim](missing {', '.join(missing)})[/dim]"
@@ -405,12 +415,11 @@ class FleetMixin:
         return True
 
     def _handed_to_peer(self: AgentDaemon, task_id: str) -> bool:
-        """Did this task's work get addressed to a peer and not yet answered?
+        """Did this task send a peer anything it has not been resumed with?
 
-        `lrd fleet send` inside a task addresses the work under that task's
-        id, so a message sitting in the outbox is proof the turn ended with
-        the job somewhere else. Checked against the outbox rather than the
-        executor's summary: the ref is a fact, the summary is a claim.
+        A message in the outbox is proof the turn ended with work somewhere
+        else: the ref is a fact, the executor's summary a claim. The task
+        parks either way; `settle` moves it on, at once if the answer is back.
         """
         if self._fleet is None:
             return False
@@ -424,15 +433,7 @@ class FleetMixin:
                 for m in self._fleet.outbox()
                 if m.local_task == task_id and m.task_id not in resumed
             ]
-            if not mine:
-                return False
-            if any(m.intent == "ask" for m in mine):
-                return True  # asks are joined: answers already back are delivered on resume
-            waiting = [m.task_id for m in mine]
-            fetched = self._fleet.fetch()
-            peers = fetched.value if fetched.success else None
-            # An answer already back means there is nothing to wait for.
-            return any(self._fleet.answer_for(mid, peers) is None for mid in waiting)
+            return bool(mine)
         except Exception as error:  # the task completes here instead of parking
             self._degraded("read the fleet outbox; not parking", error, task_id)
             return False

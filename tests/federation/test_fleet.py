@@ -78,6 +78,15 @@ def remote(request: pytest.FixtureRequest, tmp_path: Path) -> str:
     return str(path)
 
 
+def answer(node, task, text: str, exchange: str = ""):
+    """A peer's answer to one exchange, recorded and settled: how the round trip resumes."""
+    mid = exchange or task.task_id
+    recorded = node.bbs.record_peer_answer(task.task_id, mid, "peer", "answered", text)
+    if not recorded.success:
+        return recorded
+    return node.bbs.settle(task.task_id, {mid: "ask"})
+
+
 def git_only(remote: str) -> None:
     """Skip a test about git itself on any other transport."""
     if remote.startswith("memory://"):
@@ -1005,7 +1014,7 @@ class TestWaitingOnAPeer:
         task = self._running_task(alice, verifier="test -f ADVISORIES.md")
         alice.bbs.park_for_peer(task.task_id)
 
-        resumed = alice.bbs.resume_with_peer_answer(task.task_id, "ACME-2026-8814 affects flask")
+        resumed = answer(alice, task, "ACME-2026-8814 affects flask")
 
         assert resumed.success
         assert [t.task_id for t in alice.bbs.get_approved_tasks()] == [task.task_id]
@@ -1017,18 +1026,18 @@ class TestWaitingOnAPeer:
         """A second result — a retry, another peer — must not restart it."""
         task = self._running_task(alice, verifier="test -f x")
         alice.bbs.park_for_peer(task.task_id)
-        assert alice.bbs.resume_with_peer_answer(task.task_id, "first").success
+        assert answer(alice, task, "first").success
 
-        again = alice.bbs.resume_with_peer_answer(task.task_id, "second")
+        again = answer(alice, task, "second")
 
         assert not again.success
-        assert "already answered: first" in (again.error or "")
+        assert "already has an answer (answered)" in (again.error or "")
 
     def test_the_task_stays_one_file_throughout(self, alice: Instance) -> None:
         """Park and resume move it; they must not leave a copy behind."""
         task = self._running_task(alice, verifier="test -f x")
         alice.bbs.park_for_peer(task.task_id)
-        alice.bbs.resume_with_peer_answer(task.task_id, "answer")
+        answer(alice, task, "answer")
 
         copies = list((alice.data_path / ".bbs" / "tasks").rglob(f"{task.task_id}.json"))
         assert len(copies) == 1, [c.parent.name for c in copies]
@@ -1243,11 +1252,11 @@ class TestAskingIsNotDelegating:
     ) -> None:
         self._setup(alice, bob)
         task = TestTheRoundTripClosesCorrectly()._delegated(alice, to="bob")
-        assert alice.bbs.resume_with_peer_answer(task.task_id, "use A", "m1").success
+        assert answer(alice, task, "use A", "m1").success
         assert alice.bbs.claim_task(task.task_id).success
-        again = alice.bbs.resume_with_peer_answer(task.task_id, "use B", "m1")
+        again = answer(alice, task, "use B", "m1")
         assert not again.success
-        assert "m1 was already answered: use A" in (again.error or "")
+        assert "message m1 already has an answer (answered)" in (again.error or "")
 
     def test_the_cli_gives_a_second_exchange_its_own_id(self, alice: Instance) -> None:
         """A peer keys what it accepted by the message id; a second question
@@ -1988,6 +1997,7 @@ class TestTheRoundTripCloses:
         alice.fleet.send(
             FleetMessage(task_id=task.task_id, to="bob", goal="tidy history", needs=["cmd:git"])
         )
+        alice.bbs.park_for_peer(task.task_id)  # what every hand-off does
         return str(task.task_id)
 
     def test_a_peers_outcome_finishes_the_local_task(self, alice: Instance, bob: Instance) -> None:

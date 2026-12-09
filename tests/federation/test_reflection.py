@@ -12,7 +12,7 @@ from typing import Any
 from lrd.core.result import Result
 from lrd.engine.base import ExecutorResult
 from lrd.engine.evaluator import Evaluation
-from lrd.federation.bbs import Task
+from lrd.federation.bbs import Task, TaskState
 from lrd.federation.fleet import FleetMessage, Peer
 from lrd.runtime.daemon import AgentDaemon, DaemonConfig
 
@@ -291,3 +291,39 @@ class TestTheAgentAsksFirst:
         daemon._fleet.sent.clear()  # type: ignore[attr-defined]
 
         assert await daemon._reflect_on_failure(_task(), _result(passed=False)) is True
+
+
+class TestTheHandOffParks:
+    def _on_board(self, daemon: AgentDaemon) -> Task:
+        bbs = daemon._bbs
+        task = bbs.publish_task(
+            goal="write the timeline",
+            submitter_id="human",
+            submitter_fingerprint="SHA256:x",
+            verifier="true",
+        ).value
+        bbs.approve_task(task.task_id, approved_by="human")
+        return bbs.claim_task(task.task_id).value
+
+    async def test_it_parks_and_notes_what_it_sent(self, temp_dir: Path) -> None:
+        daemon = _daemon(temp_dir, [_peer()], ESCALATE)
+        task = self._on_board(daemon)
+
+        assert await daemon._reflect_on_failure(task, _result(passed=False)) is True
+
+        board = daemon._bbs.get_task(task.task_id).value
+        assert board.state is TaskState.AWAITING_PEER  # holds no slot, like any hand-off
+        assert board.fleet_sent == {task.task_id: "delegate"}
+
+    async def test_work_handed_over_once_is_not_handed_over_again(self, temp_dir: Path) -> None:
+        daemon = _daemon(temp_dir, [_peer()], ESCALATE)
+        task = self._on_board(daemon)
+        await daemon._reflect_on_failure(task, _result(passed=False))
+        bbs = daemon._bbs
+        bbs.record_peer_answer(task.task_id, task.task_id, "registry", "answered", "half of it")
+        assert bbs.settle(task.task_id).success  # gated: resumes here
+        daemon._fleet._outbox.clear()  # type: ignore[attr-defined]  # the sync drops what settled
+        again = bbs.claim_task(task.task_id).value
+
+        assert await daemon._reflect_on_failure(again, _result(passed=False)) is False
+        assert len(daemon._fleet.sent) == 1  # type: ignore[attr-defined]

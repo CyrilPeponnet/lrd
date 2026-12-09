@@ -203,8 +203,8 @@ class OutboxMixin:
         found = self._bbs.get_task(task_id) if self._bbs else None
         depth = found.value.depth if found is not None and found.success and found.value else 0
         sent = await asyncio.to_thread(self._fleet.send, message, depth)
-        if sent.success and message.intent == "ask" and self._bbs:
-            self._bbs.note_fleet_ask(task_id, message_id)  # so a person's answer waits for it
+        if sent.success and self._bbs:
+            self._bbs.note_sent(task_id, message_id, message.intent)  # so `settle` waits for it
         return "" if sent.success else sent.error or "could not send"
 
     def _trusts(self: AgentDaemon, peer: Any) -> bool:
@@ -233,7 +233,7 @@ class OutboxMixin:
             found = self._bbs.get_task(task_id) if self._bbs else None
             if found is not None and found.success and found.value is not None:
                 taken |= set(found.value.exchanges) | set(found.value.asks)
-                taken |= set(found.value.fleet_asks)
+                taken |= set(found.value.fleet_sent)
                 if found.value.peer_result:
                     taken.add(task_id)
         candidate, n = task_id, 1

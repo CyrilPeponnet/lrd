@@ -649,7 +649,7 @@ class TestPeopleAndPeersTogether:
         task = running_task(coord, "Is it safe to deploy tonight?")
         assert coord.bbs.ask(task.task_id, "q-freeze", "Any freeze this week?", []).success
         (only,) = fan_out(coord, task, ["bob"])
-        assert coord.bbs.note_fleet_ask(task.task_id, only).success  # what the daemon's send does
+        assert coord.bbs.note_sent(task.task_id, only, "ask").success  # what the daemon's send does
         return task, only
 
     def test_the_person_first_waits_for_the_peer(self, fleet4: dict[str, Instance]) -> None:
@@ -691,7 +691,7 @@ class TestPeopleAndPeersTogether:
     def test_an_unregistered_ask_is_found_by_the_connector(
         self, fleet4: dict[str, Instance]
     ) -> None:
-        """A send that skipped `note_fleet_ask` is still waited for after one sync."""
+        """A send that skipped `note_sent` is still waited for after one sync."""
         from lrd.federation import commands, people
 
         coord = fleet4["coord"]
@@ -703,3 +703,118 @@ class TestPeopleAndPeersTogether:
         coord.connector.sync()
         commands.answer(coord.bbs, "cli:local", "q1", "yes")
         assert coord.bbs.get_task(task.task_id).value.state is TaskState.AWAITING_PEER
+
+
+class TestDelegatesSettleToo:
+    """A `delegate` hands the whole job over: it joins with everything else open."""
+
+    @staticmethod
+    def delegate(coord: Instance, task: Task, peer: str, n: int = 1) -> str:
+        message_id = task.task_id if n == 1 else f"{task.task_id}~{n}"
+        assert coord.fleet.send(
+            FleetMessage(
+                task_id=message_id,
+                on_task=task.task_id if n > 1 else "",
+                to=peer,
+                goal=f"Restart the ingester on {peer}",
+                needs=[f"cluster:{peer}"],
+            )
+        ).success
+        coord.bbs.note_sent(task.task_id, message_id, "delegate")
+        return message_id
+
+    def test_a_delegate_answered_mid_run_waits_for_the_run_to_park(
+        self, fleet4: dict[str, Instance]
+    ) -> None:
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        task = running_task(coord, "Restart the ingester")
+        self.delegate(coord, task, "bob")
+        bob.connector.sync()
+        finish_imported(bob, "restarted on bob")
+
+        assert coord.connector.sync()["closed"] == 0
+        assert coord.bbs.get_task(task.task_id).value.state is TaskState.RUNNING
+        coord.bbs.park_for_peer(task.task_id)
+        assert coord.connector.sync()["closed"] == 1
+        done = coord.bbs.get_task(task.task_id).value
+        assert done.state is TaskState.COMPLETED
+        result = coord.bbs.get_result(f"result-{task.task_id}").value
+        assert result.summary == "restarted on bob" and result.executor == "fleet:bob"
+
+    def test_two_delegates_complete_once_with_both(self, fleet4: dict[str, Instance]) -> None:
+        coord, bob, dave = fleet4["coord"], fleet4["bob"], fleet4["dave"]
+        task = running_task(coord, "Restart the ingester everywhere")
+        self.delegate(coord, task, "bob")
+        self.delegate(coord, task, "dave", n=2)
+        coord.bbs.park_for_peer(task.task_id)
+        bob.connector.sync()
+        dave.connector.sync()
+        finish_imported(bob, "restarted on bob")
+        assert coord.connector.sync()["closed"] == 0  # dave still owes its part
+
+        finish_imported(dave, "restarted on dave")
+        assert coord.connector.sync()["closed"] == 1
+        result = coord.bbs.get_result(f"result-{task.task_id}").value
+        assert result.outcome == "success" and result.executor == "fleet:bob,dave"
+        assert "restarted on bob" in result.summary and "restarted on dave" in result.summary
+        assert coord.connector.sync()["closed"] == 0 and coord.fleet.outbox() == []
+
+    def test_one_failed_delegate_fails_a_task_with_no_gate(
+        self, fleet4: dict[str, Instance]
+    ) -> None:
+        coord, bob, carol = fleet4["coord"], fleet4["bob"], fleet4["carol"]
+        task = running_task(coord, "Restart the ingester everywhere")
+        self.delegate(coord, task, "bob")
+        self.delegate(coord, task, "carol", n=2)  # carol lacks cluster:carol: declines
+        coord.bbs.park_for_peer(task.task_id)
+        bob.connector.sync()
+        carol.connector.sync()
+        finish_imported(bob, "restarted on bob")
+
+        assert coord.connector.sync()["closed"] == 1
+        assert coord.bbs.get_task(task.task_id).value.state is TaskState.FAILED
+        summary = coord.bbs.get_result(f"result-{task.task_id}").value.summary
+        assert "restarted on bob" in summary and "no answer from carol (declined" in summary
+
+    def test_a_gated_delegate_resumes_on_a_delivery_and_fails_without_one(
+        self, fleet4: dict[str, Instance]
+    ) -> None:
+        coord, bob, carol = fleet4["coord"], fleet4["bob"], fleet4["carol"]
+        for peer, state in ((bob, TaskState.APPROVED), (carol, TaskState.FAILED)):
+            published = coord.bbs.publish_task(
+                goal=f"Restart on {peer.name}",
+                submitter_id="person:cyril",
+                submitter_fingerprint=coord.fingerprint,
+                verifier="test -f restarted",
+            )
+            task = published.value
+            coord.bbs.approve_task(task.task_id, approved_by="human")
+            coord.bbs.claim_task(task.task_id)
+            self.delegate(coord, task, peer.name)
+            coord.bbs.park_for_peer(task.task_id)
+            if peer.connector.sync()["imported"]:
+                finish_imported(peer, "restarted")
+            coord.connector.sync()
+            assert coord.bbs.get_task(task.task_id).value.state is state, peer.name
+
+    def test_a_delegate_and_a_person_wait_for_each_other(self, fleet4: dict[str, Instance]) -> None:
+        """Something left to do here (the person's answer): it resumes, it does not complete."""
+        from lrd.federation import commands
+
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        from lrd.federation import people
+
+        people.put(coord.data_path, people.Person(person_id="cyril", role="operator"))
+        people.link(coord.data_path, people.issue_code(coord.data_path, "cli:local"), "cyril")
+        task = running_task(coord, "Restart the ingester if there is no freeze")
+        coord.bbs.ask(task.task_id, "q-freeze", "Any freeze this week?", [])
+        self.delegate(coord, task, "bob", n=2)
+        coord.bbs.park_for_peer(task.task_id)
+        bob.connector.sync()
+        finish_imported(bob, "restarted on bob")
+        assert coord.connector.sync()["closed"] == 0
+
+        assert commands.answer(coord.bbs, "cli:local", "q-freeze", "no freeze").success
+        back = coord.bbs.get_task(task.task_id).value
+        assert back.state is TaskState.APPROVED
+        assert "no freeze" in back.context and "restarted on bob" in back.context

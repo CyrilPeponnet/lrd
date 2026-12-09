@@ -149,8 +149,8 @@ class Task:
     depth: int = 0
     # Peers' answers by exchange id, awaiting the join: {peer, status, text, question, at}.
     answers: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # Fleet asks sent for this task: the join waits on these and on `asks` together.
-    fleet_asks: list[str] = field(default_factory=list)
+    # Fleet messages sent for this task, id -> intent (ask, delegate). `settle` waits on these.
+    fleet_sent: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -192,7 +192,7 @@ class Task:
             "meta": self.meta,
             "depth": self.depth,
             "answers": self.answers,
-            "fleet_asks": self.fleet_asks,
+            "fleet_sent": self.fleet_sent,
         }
 
     @classmethod
@@ -231,7 +231,7 @@ class Task:
             meta={str(k): str(v) for k, v in (data.get("meta") or {}).items()},
             depth=int(data.get("depth") or 0),
             answers=dict(data.get("answers") or {}),
-            fleet_asks=[str(m) for m in data.get("fleet_asks") or []],
+            fleet_sent={str(k): str(v) for k, v in (data.get("fleet_sent") or {}).items()},
         )
 
     def open_asks(self) -> list[str]:
@@ -730,58 +730,6 @@ class TaskQueue:
         task.session = session
         return self._restate(task, TaskState.AWAITING_PEER)
 
-    def resume_with_peer_answer(
-        self, task_id: str, answer: str, exchange: str = "", question: str = ""
-    ) -> Result[Task]:
-        """Put a parked task back in the queue, carrying the peer's answer.
-
-        The peer answered the *question*; the deliverable still has to exist
-        here, which is what this instance's verifier checks. So the answer is
-        an input to a second attempt rather than the end of the task.
-
-        Each exchange resumes the task once: `exchanges` records the first
-        answer per message id, so a later result for the same message — a
-        retry, a second peer it was re-addressed to — cannot restart it
-        again, and is refused naming the first. A task may hold several
-        exchanges (ask, continue, ask again); it was one per task, because
-        the outbox and the guard were both keyed by the task's id.
-
-        Args:
-            task_id: The parked task.
-            answer: What the peer returned.
-            exchange: The message id answered; the task's own id by default.
-            question: What was asked, so a run that cannot resume its session
-                knows what the answer answers.
-
-        Returns:
-            The re-queued task, or a failure when this exchange was answered.
-        """
-        found = self.provider.get(BBSObjectType.TASK, task_id)
-        if not found.success or found.value is None:
-            return Result.fail(found.error or "Task not found")
-
-        task = Task.from_dict(found.value)
-        key = exchange or task_id
-        if key in task.exchanges:
-            return Result.fail(f"message {key} was already answered: {task.exchanges[key][:120]}")
-        if task.peer_result and not task.exchanges:
-            # Resumed before exchanges were recorded: one answer was the allowance
-            return Result.fail("Task has already been resumed with a peer's answer")
-        if task.state not in (TaskState.AWAITING_PEER, TaskState.RUNNING):
-            return Result.fail(f"Task is not waiting on a peer: {task.state.value}")
-
-        # Belt and braces: a task parked before this release existed, or by
-        # any path that forgot, must still be claimable once it comes back.
-        self.provider.unlock(task_id)
-        asked = f"You asked (message {key}): {question}\n" if question else ""
-        task.peer_result = answer
-        task.exchanges[key] = answer[:500]
-        task.context = (
-            f"{task.context}\n\n{asked}A peer answered the part this instance could"
-            f" not do (message {key}):\n{answer}\n\nUse it to finish the goal here."
-        ).strip()
-        return self._restate(task, TaskState.APPROVED)
-
     def record_peer_answer(
         self,
         task_id: str,
@@ -825,28 +773,31 @@ class TaskQueue:
 
         return self._update(task_id, change)
 
-    def join_peer_answers(self, task_id: str, group: list[str]) -> Result[Task]:
-        """Resume a parked task once, with every answer in `group`: see `settle`."""
-        return self.settle(task_id, group)
-
-    def note_fleet_ask(self, task_id: str, message_id: str) -> Result[Task]:
-        """Record a fleet ask sent for this task, so the join waits for it."""
+    def note_sent(self, task_id: str, message_id: str, intent: str) -> Result[Task]:
+        """Record a fleet message sent for this task, so `settle` waits for it."""
 
         def change(task: Task) -> str:
-            if message_id in task.fleet_asks:
+            if message_id in task.fleet_sent:
                 return "already noted"
-            task.fleet_asks.append(message_id)
+            task.fleet_sent[message_id] = intent
             return ""
 
         return self._update(task_id, change)
 
-    def settle(self, task_id: str, group: list[str] | None = None) -> Result[Task]:
-        """Resume a parked task once, when everything it waits on has an answer.
+    def settle(self, task_id: str, sent: dict[str, str] | None = None) -> Result[Task]:
+        """Move a parked task on once, when everything it waits on is resolved.
 
-        It waits on its fleet asks (`fleet_asks`, plus `group`) and on the
-        questions it asked people (`asks`) together: whichever answer comes
-        last resumes it, with all of them. Refused while the task is not
-        parked or anything is still open.
+        It waits on the fleet messages it sent (`fleet_sent`, plus `sent`) and
+        on the questions it asked people (`asks`), together: whichever answer
+        comes last moves it, with all of them. When everything open was a
+        delegate, the work was handed over whole: it fails if no peer
+        delivered, and completes on their results if there is no gate (all
+        must have delivered). Anything else resumes here with every answer.
+        Refused while the task is not parked or anything is still open.
+
+        Args:
+            task_id: The parked task.
+            sent: Messages found for it this cycle (id -> intent), noted if new.
         """
         found = self.provider.get(BBSObjectType.TASK, task_id)
         if not found.success or found.value is None:
@@ -854,8 +805,9 @@ class TaskQueue:
         task = Task.from_dict(found.value)
         if task.state is not TaskState.AWAITING_PEER:
             return Result.fail(f"Task is not waiting on a peer: {task.state.value}")
-        task.fleet_asks += [m for m in group or [] if m not in task.fleet_asks]
-        fleet = [m for m in task.fleet_asks if m not in task.exchanges]
+        for mid, intent in (sent or {}).items():
+            task.fleet_sent.setdefault(mid, intent)
+        fleet = [m for m in task.fleet_sent if m not in task.exchanges]
         human = [m for m in task.asks if m not in task.exchanges]
         missing = [m for m in fleet if m not in task.answers]
         missing += [m for m in human if not task.asks[m].get("answer")]
@@ -864,13 +816,28 @@ class TaskQueue:
         answers = {m: task.answers[m] for m in fleet}
         answers |= {m: _person_answer(task.asks[m]) for m in human}
         if not answers:
-            return Result.fail("nothing to join: every exchange was already resumed")
+            return Result.fail("nothing to settle: every exchange was already resumed")
 
-        self.provider.unlock(task_id)
-        task.context = f"{task.context}\n\n{_joined_text(answers)}".strip()
         task.peer_result = "\n".join(_answer_line(a) for a in answers.values())
         for mid, answer in answers.items():
             task.exchanges[mid] = _answer_line(answer)[:500]
+        handed_over = not human and all(task.fleet_sent[m] == "delegate" for m in fleet)
+        delivered = [a.get("status") == "answered" for a in answers.values()]
+        if handed_over and (not any(delivered) or not task.verifier):
+            self.provider.publish(BBSObjectType.TASK, task_id, task.to_dict())
+            peers = sorted({str(a.get("peer", "?")) for a in answers.values()})
+            done = self.complete_task(
+                task_id,
+                outcome="success" if all(delivered) else "failure",
+                summary=task.peer_result,
+                executor="fleet:" + ",".join(peers),
+            )
+            if not done.success:
+                return Result.fail(done.error or "could not complete")
+            closed = self.get_task(task_id)
+            return closed if closed.success else Result.fail(closed.error or "")
+        self.provider.unlock(task_id)
+        task.context = f"{task.context}\n\n{_joined_text(answers)}".strip()
         return self._restate(task, TaskState.APPROVED)
 
     def _update(self, task_id: str, change: Any) -> Result[Task]:

@@ -470,11 +470,10 @@ class FleetConnector(BaseConnector):
 
         Each outbox message resolves once: a result (answered or failed), a
         refusal nobody re-addressed it from (declined), or its deadline
-        passing (timeout). A `delegate` resolves its task at once, as before.
-        `ask`s are joined: their task resumes once, when every ask it has
-        open is resolved, with all the answers. An ask still unanswered at
-        the join is kept under `expired/`, so a late answer is recorded on
-        the task and resumes nothing.
+        passing (timeout). Each is recorded on its task, and `BBS.settle`
+        moves the task on once, when everything it waits on is resolved. A
+        message still unanswered then is kept under `expired/`, so a late
+        answer is recorded on the task and moves nothing.
 
         Args:
             peers: Peers from this cycle's fetch.
@@ -504,13 +503,13 @@ class FleetConnector(BaseConnector):
             found = self.bbs.get_task(local_id)
             task = found.value if found.success else None
             resolution = self._resolution(message, answers, declines, moved)
-            if message.intent == "ask":
-                if task is None:
-                    if resolution:  # no task to resume; the answer stays in the peer's results/
-                        closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
-                    continue
-                if message.task_id not in task.fleet_asks and task.state.value not in _ENDED:
-                    self.bbs.note_fleet_ask(local_id, message.task_id)
+            if task is None:
+                if message.task_id in answers:  # `fleet await` reads the peer's results/, kept
+                    closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
+                continue
+            if task.state.value not in _ENDED:
+                if message.task_id not in task.fleet_sent:
+                    self.bbs.note_sent(local_id, message.task_id, message.intent)
                 held = task.answers.get(message.task_id, {})
                 fresh = not held or (
                     held.get("status") == "timeout" and resolution and resolution[1] != "timeout"
@@ -519,20 +518,10 @@ class FleetConnector(BaseConnector):
                     self.bbs.record_peer_answer(
                         local_id, message.task_id, *resolution, question=message.goal
                     )
-                groups.setdefault(local_id, []).append(message)
-                continue
-            if message.task_id in answers:
-                peer_id, outcome = answers[message.task_id]
-                if self._close_on_result(message, task, peer_id, outcome):
-                    closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
-                    closing.closed += 1
-            elif resolution and task is not None:
-                if self._close_unanswered(message, task, *resolution):
-                    closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
-                    closing.closed += 1
+            groups.setdefault(local_id, []).append(message)
 
         for local_id, messages in groups.items():
-            joined = self.bbs.join_peer_answers(local_id, [m.task_id for m in messages])
+            joined = self.bbs.settle(local_id, {m.task_id: m.intent for m in messages})
             if not joined.success or joined.value is None:
                 found = self.bbs.get_task(local_id)
                 task = found.value if found.success else None
@@ -584,51 +573,6 @@ class FleetConnector(BaseConnector):
         if past_deadline(message.deadline):
             return message.to, "timeout", f"deadline {message.deadline} passed"
         return None
-
-    def _close_on_result(self, message: Any, task: Any, peer_id: str, outcome: FleetResult) -> bool:
-        """A `delegate` answered: resume a gated task with it, or close on it."""
-        # A gated goal must exist here: the answer feeds a second attempt.
-        resumable = (
-            task is not None
-            and bool(task.verifier)
-            and outcome.task_id not in task.exchanges
-            and not (task.peer_result and not task.exchanges)
-            and outcome.outcome == "success"
-        )
-        if resumable:
-            resumed = self.bbs.resume_with_peer_answer(
-                message.local_task, outcome.summary, outcome.task_id, question=message.goal
-            )
-            return bool(resumed.success)
-        done = self.bbs.complete_task(
-            message.local_task,
-            outcome=outcome.outcome,
-            summary=outcome.summary,
-            executor=f"fleet:{peer_id}",
-        )
-        return bool(done.success)
-
-    def _close_unanswered(
-        self, message: Any, task: Any, peer_id: str, status: str, text: str
-    ) -> bool:
-        """A `delegate` refused with nowhere else to go, or past its deadline."""
-        from lrd.federation.queue import TaskState
-
-        if task.state is not TaskState.AWAITING_PEER:
-            return False  # a run still going may yet do the work itself; wait for it to park
-        why = f"no answer from {peer_id} ({status}: {text})"
-        if task.verifier:
-            # Its own gate decides whether this instance can finish it after all.
-            return bool(
-                self.bbs.resume_with_peer_answer(
-                    message.local_task, why, message.task_id, question=message.goal
-                ).success
-            )
-        return bool(
-            self.bbs.complete_task(
-                message.local_task, outcome="failure", summary=why, executor=f"fleet:{peer_id}"
-            ).success
-        )
 
     def _late_answers(self, answers: dict[str, tuple[str, FleetResult]], closing: Closing) -> int:
         """Answers to asks that expired before the join: recorded, never resumed."""

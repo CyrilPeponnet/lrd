@@ -85,8 +85,7 @@ class ResultsMixin:
 
         # Second: is this work for somebody else? Asked *before* the task is
         # closed, because a task completed as a failure cannot be reopened by
-        # a peer's answer — and leaving it running is what lets the round
-        # trip close it when the answer arrives.
+        # a peer's answer; a hand-off parks it instead.
         if await self._reflect_on_failure(task, result, evaluation):
             return
 

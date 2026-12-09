@@ -1026,7 +1026,8 @@ class TestParkingReleasesTheClaim:
         bbs = BBS(temp_dir, "me", "SHA256:x")
         task = self._claimed(bbs)
         bbs.park_for_peer(task.task_id)
-        bbs.resume_with_peer_answer(task.task_id, "the peer said 42")
+        bbs.record_peer_answer(task.task_id, task.task_id, "peer", "answered", "the peer said 42")
+        bbs.settle(task.task_id, {task.task_id: "ask"})
 
         assert [t.task_id for t in bbs.get_approved_tasks()] == [task.task_id]
         assert bbs.claim_task(task.task_id).success  # this used to be impossible

@@ -126,7 +126,8 @@ class TestTasksShowCommand:
         assert "b-01" in out  # the run log's delegated event named the peer
 
         # The peer's answer brings the task back, carrying the answer with it.
-        assert bbs.resume_with_peer_answer(task.task_id, "the answer from b-01").success
+        bbs.record_peer_answer(task.task_id, task.task_id, "b-01", "answered", "the answer from b-01")
+        assert bbs.settle(task.task_id, {task.task_id: "delegate"}).success
         rc = cmd_bbs_tasks_show(
             Namespace(
                 data_path=str(data_path),

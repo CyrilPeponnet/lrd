@@ -811,7 +811,7 @@ def _exchange_id(args: argparse.Namespace, fleet: Any, task_id: str) -> str:
         found = BBS(Path(args.data_path), agent.name, agent.fingerprint).get_task(task_id)
         if found.success and found.value is not None:
             taken |= set(found.value.exchanges) | set(found.value.asks)
-            taken |= set(found.value.fleet_asks)
+            taken |= set(found.value.fleet_sent)
             if found.value.peer_result:
                 taken.add(task_id)
     candidate, n = task_id, 1

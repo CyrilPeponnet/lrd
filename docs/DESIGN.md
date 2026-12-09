@@ -255,12 +255,15 @@ every peer's tree.
   (`lrd fleet send`). The asking task is **parked**, holding no slot. When the
   answer arrives, a task without a verifier closes on it. A task with one is
   re-run with the answer as input, and its own gate decides.
-- **Fan-out.** Every message resolves once: answered, failed, declined with no
-  other peer to try, or past its deadline. A task's `ask`s are joined: it
-  resumes once, when all of them are resolved, with every answer
-  (`Task.answers`, `join_peer_answers`). An ask that expired is kept under
-  `expired/` in the sender's tree, so a late answer is recorded on the task
-  and resumes nothing.
+- **One join.** Every message resolves once: answered, failed, declined with no
+  other peer to try, or past its deadline. A parked task waits on everything
+  it sent (`Task.fleet_sent`, asks and delegates) and every question it asked a
+  person (`Task.asks`), and `BBS.settle` moves it on once, when all of them are
+  resolved. If everything open was a delegate, the job was handed over whole:
+  it fails when no peer delivered, and completes on their results when there
+  is no gate. Otherwise it resumes here with every answer. A message that
+  expired is kept under `expired/` in the sender's tree, so a late answer is
+  recorded on the task and moves nothing.
 - **Bounds.** A message carries its hop count, and both ends refuse work past
   `max_depth` (default 1), so work cannot loop. `meta` is a small signed
   str-to-str map that reaches the recipient's task verbatim. An instance's

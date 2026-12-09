@@ -666,13 +666,22 @@ peers in one turn. It parks, and resumes **once**, when every ask is resolved: a
 failed, declined with nowhere else to go, or past its `--deadline`. The resumed run gets
 every answer, and a missing one reads `no answer from <peer> (<why>)`. An answer that
 arrives after that is recorded on the task (`lrd bbs tasks show`) and resumes nothing.
-A `delegate` with a deadline, or refused with no other peer to try, ends instead of
-waiting for ever: its gate decides if it has one, otherwise it fails with the reason.
-Nothing resolves while the run that sent the work is still going: a deadline that passes
-mid-run is settled when the task parks, and an answer that lands before then still counts.
-A task that asks a person (`lrd ask`) and peers in the same turn waits for all of them:
-whichever answer comes last, a person's `lrd answer` or a peer's result, resumes it once
-with every answer.
+A task waits on everything it has open at once: asks, delegates and questions to a
+person (`lrd ask`). Whichever answer comes last, a peer's result or a person's
+`lrd answer`, moves it on once, with every answer. Nothing moves while the run that sent
+the work is still going: a deadline that passes mid-run is settled when the task parks.
+
+A `delegate` hands the whole job over, so when everything open was a delegate:
+
+| peers delivered | no verifier                  | verifier                       |
+| --------------- | ---------------------------- | ------------------------------ |
+| all             | completes with their results | resumes here; the gate decides |
+| some            | fails, naming who did not    | resumes here; the gate decides |
+| none            | fails with the reasons       | fails with the reasons         |
+
+A delegate past its deadline, or refused with no other peer to try, counts as not
+delivered. A task handed over once is not handed over again: the rest of the job is done
+here.
 
 ```bash
 lrd fleet send --peer eu-1 --intent ask --deadline 5m --needs cluster:eu-1 \

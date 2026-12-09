@@ -204,7 +204,7 @@ class TestAPeerARunMayReach:
         assert message.meta == {"surface": "teams"} and message.intent == "ask"
         assert message.deadline == "2030-01-01T00:00:00+00:00" and message.depth == 1
 
-    def test_an_ask_is_noted_on_its_task_so_a_person_s_answer_waits(self, daemon) -> None:
+    def test_what_it_sends_is_noted_on_its_task_so_settle_waits(self, daemon) -> None:
         from lrd.federation.bbs import TrustLevel
 
         daemon._bbs.set_trust("b-02", "SHA256:b02", TrustLevel.TRUSTED)
@@ -217,7 +217,10 @@ class TestAPeerARunMayReach:
         _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "load?", "intent": "ask"})
         _ask(daemon, work, "fleet.send", {"to": "b-02", "goal": "do it"})
         asyncio.run(daemon._close_outbox(work))
-        assert daemon._bbs.get_task(task.task_id).value.fleet_asks == [task.task_id]
+        assert daemon._bbs.get_task(task.task_id).value.fleet_sent == {
+            task.task_id: "ask",
+            f"{task.task_id}~2": "delegate",
+        }
 
     def test_bad_meta_or_deadline_is_refused(self, daemon) -> None:
         from lrd.federation.bbs import TrustLevel
