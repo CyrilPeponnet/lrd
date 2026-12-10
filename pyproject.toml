@@ -1,6 +1,6 @@
 [project]
 name = "lrd"
-version = "0.8.2"
+version = "0.8.3"
 description = "LRD - A self-evolving agent orchestrator driving commodity executors"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -23,7 +23,7 @@ dependencies = [
     "rich-argparse>=1.5",   # colored --help across all subcommands
     "argcomplete>=3.0",     # shell completion, incl. live task ids
     # memory's store (lrd/capabilities/memory_hive.py), from its repository
-    "hive @ git+https://github.com/CyrilPeponnet/hive.git@v0.11.0",
+    "hive @ git+https://github.com/CyrilPeponnet/hive.git@v0.13.0",
 ]
 
 [project.optional-dependencies]
