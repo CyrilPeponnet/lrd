@@ -557,7 +557,7 @@ class TasksMixin:
             return None
         if task.session and getattr(executor, "resumes_sessions", False):
             return task.session, (
-                f"Your message was answered:\n\n{task.peer_result}\n\n"
+                f"The answers to what you sent:\n\n{task.peer_result}\n\n"
                 "Continue the task from where you stopped."
             )
         from lrd.runtime.audit import read_transcript_events, trace_for_triage
@@ -802,6 +802,7 @@ class TasksMixin:
                 ),
                 work_dir=work_dir,
                 task_id=task.task_id if attempt == 0 else f"{task.task_id}-r{attempt}",
+                board_task_id=task.task_id,  # what LRD_TASK_ID names: a retry id is no board task
                 system_prompt=system_prompt,
                 add_dirs=add_dirs,
                 skills_stage=str(stage) if stage else "",

@@ -149,10 +149,10 @@ class TestAPeerARunMayReach:
             def outbox(self):
                 return []
 
-            def send(self, message, origin_depth=0):
+            def send(self, message, origin_depth=0, taken=()):
                 message.depth = origin_depth + 1
                 sent.append(message)
-                return Result.ok("sent")
+                return Result.ok(message.task_id)  # the id it was sent under
 
         daemon._fleet = Fleet()
         return sent

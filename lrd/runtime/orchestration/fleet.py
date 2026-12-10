@@ -257,12 +257,13 @@ class FleetMixin:
                 needs=list(task.needs),
             ),
             task.depth,
+            self._used_ids(task.task_id),
         )
         if not sent.success:
             return False
         if self._bbs is not None:
             # Parked like every hand-off: it holds no slot, and `settle` moves it on.
-            self._bbs.note_sent(task.task_id, message_id, "delegate")
+            self._bbs.note_sent(task.task_id, str(sent.value), "delegate")
             self._bbs.park_for_peer(task.task_id)
         from lrd.core.console import console, escape
 
@@ -392,6 +393,7 @@ class FleetMixin:
                 kind=task.kind,
             ),
             task.depth,
+            self._used_ids(task.task_id),
         )
         if not sent.success:
             return False
@@ -404,7 +406,7 @@ class FleetMixin:
         # `requeue_running_tasks` on the next daemon start. The same reasoning
         # as the post-execution park; this is just the other way work leaves.
         if self._bbs is not None:
-            self._bbs.note_sent(task.task_id, task.task_id, "delegate")
+            self._bbs.note_sent(task.task_id, str(sent.value), "delegate")
             self._bbs.park_for_peer(task.task_id)
         console.print(
             f"  [accent]→ delegated to {escape(chosen)}[/accent] [dim](missing {', '.join(missing)})[/dim]"

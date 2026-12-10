@@ -14,6 +14,7 @@ signature, `state.sig` over the whole tree, and how a change is applied.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -549,6 +550,17 @@ def build_card(
     }
 
 
+def _message_at(files: dict[str, str], message_id: str) -> FleetMessage | None:
+    """The message a tree holds under `outbox/<id>`, or None."""
+    raw = files.get(f"{OUTBOX}/{message_id}.json")
+    if raw is None:
+        return None
+    try:
+        return FleetMessage.from_dict(json.loads(raw))
+    except (json.JSONDecodeError, TypeError, ValueError, OverflowError, AttributeError):
+        return FleetMessage(task_id=message_id, to="", goal="")  # unreadable: still taken
+
+
 class Fleet:
     """This agent's view of the fleet: its own tree, and its peers'.
 
@@ -895,7 +907,9 @@ class Fleet:
         """The roster this agent publishes, if it is an authority."""
         return self.state().get(ROSTER_FILE, "")
 
-    def send(self, message: FleetMessage, origin_depth: int = 0) -> Result[str]:
+    def send(
+        self, message: FleetMessage, origin_depth: int = 0, taken: Iterable[str] = ()
+    ) -> Result[str]:
         """Address work to a peer by adding it to this agent's outbox.
 
         The same goal to the same peer is sent once. `lrd fleet send` builds
@@ -908,6 +922,15 @@ class Fleet:
         Re-addressing is unaffected: it sends to a *different* peer, which is
         a different question. A genuine re-ask after an answer is unaffected
         too, because closing the work drops it from the outbox.
+
+        The id is settled inside the write, against the tree being written:
+        if `outbox/<id>` already holds other work, or the id is in `taken`
+        (ids the board has used), the next free `<task>~n` is used. A mirror
+        rolled back by a concurrent fetch, or a write re-applied after a
+        rejected push, then cannot put a second message under the first's id.
+
+        Returns:
+            The id the message was sent under.
         """
         message.from_id = message.from_id or self.agent_id
         message.depth = origin_depth + 1
@@ -922,7 +945,25 @@ class Fleet:
         for pending in self.outbox():
             if pending.to == message.to and pending.goal == message.goal:
                 return Result.ok(pending.task_id)
-        return self.publish(outbox=[message])
+        local, reserved = message.local_task, set(taken)
+
+        def place(base: dict[str, str]) -> dict[str, str]:
+            files, n, candidate = dict(base), 1, message.task_id
+            while True:
+                held = _message_at(files, candidate)
+                if held is not None and held.to == message.to and held.goal == message.goal:
+                    break  # this very message, already written by an earlier attempt
+                if held is None and candidate not in reserved:
+                    break
+                n += 1
+                candidate = f"{local}~{n}"
+            message.task_id = candidate
+            message.on_task = local if candidate != local else ""
+            files[f"{OUTBOX}/{candidate}.json"] = json.dumps(message.to_dict(), indent=2)
+            return files
+
+        written = self._write(place, "1 sent")
+        return Result.ok(message.task_id) if written.success else written
 
     def answer_for(self, task_id: str, peers: list[Peer] | None = None) -> FleetResult | None:
         """The peer's result for work this agent addressed under `task_id`.

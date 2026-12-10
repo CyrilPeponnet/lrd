@@ -15,6 +15,7 @@ class GateFakeExecutor(Executor):
         super().__init__()
         self.goals: list[str] = []
         self.task_ids: list[str] = []
+        self.board_ids: list[str] = []
         self.create_file_on_attempt = create_file_on_attempt
 
     async def execute(
@@ -27,6 +28,7 @@ class GateFakeExecutor(Executor):
     ) -> ExecutorResult:
         self.goals.append(goal)
         self.task_ids.append(task_id)
+        self.board_ids.append(kwargs.get("board_task_id", ""))
         if self.create_file_on_attempt == len(self.goals):
             (work_dir / "done.txt").write_text("ok")
         return ExecutorResult(task_id=task_id, outcome="success", summary="did it")
@@ -86,6 +88,7 @@ class TestExecuteWithGate:
         # Retry carries feedback and a distinct task id
         assert "failed verification" in fake.goals[1]
         assert fake.task_ids == ["t-gate", "t-gate-r1"]
+        assert fake.board_ids == ["t-gate", "t-gate"]  # LRD_TASK_ID names the board task
 
     async def test_verifier_passing_on_retry_succeeds(self, temp_dir: Path) -> None:
         fake = GateFakeExecutor(create_file_on_attempt=2)

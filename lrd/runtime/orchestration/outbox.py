@@ -202,9 +202,12 @@ class OutboxMixin:
         )
         found = self._bbs.get_task(task_id) if self._bbs else None
         depth = found.value.depth if found is not None and found.success and found.value else 0
-        sent = await asyncio.to_thread(self._fleet.send, message, depth)
+        sent = await asyncio.to_thread(
+            self._fleet.send, message, depth, self._used_ids(task_id)
+        )
         if sent.success and self._bbs:
-            self._bbs.note_sent(task_id, message_id, message.intent)  # so `settle` waits for it
+            # Under the id the write settled on, so `settle` waits for it.
+            self._bbs.note_sent(task_id, str(sent.value), message.intent)
         return "" if sent.success else sent.error or "could not send"
 
     def _trusts(self: AgentDaemon, peer: Any) -> bool:
@@ -224,18 +227,20 @@ class OutboxMixin:
             and record.fingerprint == peer.fingerprint
         )
 
-    def _exchange_id(self: AgentDaemon, task_id: str) -> str:
-        """The id for a new exchange on `task_id`: the task's own id the
-        first time, then `<task>~2`, `<task>~3`, … (a peer keys what it
-        accepted by that id)."""
-        taken = {m.task_id for m in self._fleet.outbox()} if self._fleet else set()
+    def _used_ids(self: AgentDaemon, task_id: str) -> set[str]:
+        """Message ids the board says `task_id` has used."""
         with suppress(Exception):
             found = self._bbs.get_task(task_id) if self._bbs else None
             if found is not None and found.success and found.value is not None:
-                taken |= set(found.value.exchanges) | set(found.value.asks)
-                taken |= set(found.value.fleet_sent)
-                if found.value.peer_result:
-                    taken.add(task_id)
+                return set(found.value.used_ids())
+        return set()
+
+    def _exchange_id(self: AgentDaemon, task_id: str) -> str:
+        """The id for a new exchange on `task_id`: the task's own id the
+        first time, then `<task>~2`, `<task>~3`, … (a peer keys what it
+        accepted by that id). A first guess: `Fleet.send` settles it."""
+        taken = {m.task_id for m in self._fleet.outbox()} if self._fleet else set()
+        taken |= self._used_ids(task_id)
         candidate, n = task_id, 1
         while candidate in taken:
             n += 1

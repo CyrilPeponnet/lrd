@@ -276,6 +276,8 @@ harness better on average?" Don't use one loop's instrument on the other.
   `discloses` and `escapes_workdir` but never blocks. A gate killed at
   `daemon.gate_timeout` (default 300s) is reported as a timeout.
 - **LRD → executor environment**: `LRD_DATA_PATH`, `LRD_CONFIG` and `LRD_TASK_ID`.
+  `LRD_TASK_ID` is always the board task, also on a gate retry (which runs as
+  `<task>-rN`); a CLI command given an id the board lacks refuses.
 - **The prompt follows the tools**: a harness without a shell gets no commit,
   memory or fleet instructions (`identity.agent.harness_has_shell`, decided per arm).
 - **A profile may resolve its launch** with `resolve: "<cmd>"`. That command runs
@@ -327,6 +329,9 @@ The design is `docs/DESIGN.md`, "Fleet".
   belongs in `Fleet`, above it. A new backend joins `BACKENDS` in
   `tests/federation/test_fleet_transport.py` and the `remote` fixture of
   `test_fleet.py`, and passes both unchanged. `memory://<name>` is for tests.
+- **`Fleet.send` settles the message id inside the write**, against the tree it
+  writes and the board's `Task.used_ids()`, and returns it. Record that id
+  (`note_sent`), never the one you guessed.
 - **One join, `BBS.settle`**: a parked task moves on once, when everything it
   sent (`Task.fleet_sent`, asks and delegates) is answered, failed, declined
   with nowhere else to go, or past its deadline, and every question to a person

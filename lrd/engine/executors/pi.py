@@ -27,7 +27,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from lrd.engine.base import Executor, ExecutorResult, LaunchError, TranscriptEvent, run_subprocess
+from lrd.engine.base import (
+    Executor,
+    ExecutorResult,
+    LaunchError,
+    TranscriptEvent,
+    board_task,
+    run_subprocess,
+)
 
 # Last pi (npm: @earendil-works/pi-coding-agent) version this adapter was
 # verified against. Bump only after re-running tests/engine/ against the new
@@ -202,7 +209,9 @@ class PiExecutor(Executor):
             # because the question is the same for every adapter that works in
             # a directory, and the answer must not depend on the executor
             # being honest or even self-aware.
-            argv, env = await self.launch(args, work_dir, {"LRD_TASK_ID": task_id})
+            argv, env = await self.launch(
+                args, work_dir, {"LRD_TASK_ID": board_task(task_id, kwargs)}
+            )
             before = self._git_snapshot(work_dir)
             stdout, stderr, returncode, timed_out = await run_subprocess(
                 argv, cwd=work_dir, env=env, timeout=kwargs.get("timeout")

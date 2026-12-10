@@ -119,6 +119,11 @@ def verified(result: "ExecutorResult") -> bool | None:
     return bool(gate.get("passed")) and result.metadata.get("deliverable") != "no_commits"
 
 
+def board_task(task_id: str, kwargs: dict[str, Any]) -> str:
+    """The board task a run belongs to, for `LRD_TASK_ID`: a gate retry runs as `<task>-rN`."""
+    return str(kwargs.get("board_task_id") or task_id)
+
+
 def headline_from(*texts: str, limit: int = 80) -> str:
     """One line naming what happened, for a listing that shows a hundred rows.
 

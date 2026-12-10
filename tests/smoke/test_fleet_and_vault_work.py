@@ -104,6 +104,49 @@ class TestFleet:
         _run(a, "fleet", "flow")
         assert "b-01" in capsys.readouterr().out
 
+    def _from_a_task(self, a: Path, b: Path) -> str:
+        from lrd.federation.bbs import BBS
+        from lrd.identity.agent import load_agent
+
+        _run(a, "fleet", "sync")
+        _run(b, "fleet", "sync")
+        _run(a, "fleet", "sync")
+        _run(a, "bbs", "trust", "add", "b-01", _fingerprint(b), "--level", "delegated")
+        agent = load_agent(a / "data" / "agent.md")
+        board = BBS(a / "data", agent.name, agent.fingerprint)
+        task = board.publish_task(
+            goal="g", submitter_id="person:cyril", submitter_fingerprint=agent.fingerprint
+        ).value
+        board.approve_task(task.task_id, approved_by="human")
+        board.claim_task(task.task_id)
+        return str(task.task_id)
+
+    def test_two_sends_from_one_task_get_two_ids_on_its_board(
+        self, two_instances, monkeypatch
+    ) -> None:
+        """Defect: the second send reused the first's id and replaced it in the outbox."""
+        from lrd.federation.bbs import BBS
+        from lrd.identity.agent import load_agent
+
+        a, b = two_instances
+        task_id = self._from_a_task(a, b)
+        monkeypatch.setenv("LRD_TASK_ID", task_id)
+        _run(a, "fleet", "send", "--peer", "b-01", "--intent", "ask", "load here?")
+        _run(a, "fleet", "send", "--peer", "b-01", "--intent", "ask", "load there?")
+
+        agent = load_agent(a / "data" / "agent.md")
+        task = BBS(a / "data", agent.name, agent.fingerprint).get_task(task_id).value
+        assert task.fleet_sent == {task_id: "ask", f"{task_id}~2": "ask"}
+
+    def test_a_task_id_not_on_the_board_cannot_send(self, two_instances, monkeypatch, capsys):
+        """Defect: a gate retry's `<task>-r1` read as depth 0, so imported work went on."""
+        a, b = two_instances
+        task_id = self._from_a_task(a, b)
+        monkeypatch.setenv("LRD_TASK_ID", f"{task_id}-r1")
+        capsys.readouterr()
+        _run(a, "fleet", "send", "--peer", "b-01", "go on", expect=1)
+        assert "is not a task on this board" in " ".join(capsys.readouterr().err.split())
+
     def test_an_unconfigured_fleet_says_so_rather_than_failing_oddly(
         self, instance: Path, capsys
     ) -> None:

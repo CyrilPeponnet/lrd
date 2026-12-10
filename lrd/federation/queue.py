@@ -242,6 +242,13 @@ class Task:
             if mid not in self.exchanges and not ask.get("answer")
         ]
 
+    def used_ids(self) -> set[str]:
+        """Message ids this task has used: a new exchange must take another."""
+        used = set(self.exchanges) | set(self.asks) | set(self.fleet_sent)
+        if self.peer_result:
+            used.add(self.task_id)
+        return used
+
     def answered_asks(self) -> list[str]:
         """Questions answered while the run that asked was still going."""
         return [
@@ -838,6 +845,8 @@ class TaskQueue:
             return closed if closed.success else Result.fail(closed.error or "")
         self.provider.unlock(task_id)
         task.context = f"{task.context}\n\n{_joined_text(answers)}".strip()
+        # A resumed session never sees the context: it is told this, who answered what.
+        task.peer_result = _attributed(answers)
         return self._restate(task, TaskState.APPROVED)
 
     def _update(self, task_id: str, change: Any) -> Result[Task]:
@@ -1305,6 +1314,17 @@ def _person_answer(ask: dict[str, Any]) -> dict[str, Any]:
         "text": str(ask.get("answer", "")),
         "question": ask.get("question", ""),
     }
+
+
+def _attributed(answers: dict[str, dict[str, Any]]) -> str:
+    """Each answer with who gave it and what it answers, as a resumed run is told."""
+    lines = []
+    for mid, answer in answers.items():
+        question = str(answer.get("question", "")).strip()
+        asked = f', you asked "{question}"' if question else ""
+        lines.append(f"- {answer.get('peer', '?')} (message {mid}{asked}):")
+        lines += [f"  {line}" for line in _answer_line(answer).splitlines() or [""]]
+    return "\n".join(lines)
 
 
 def _joined_text(answers: dict[str, dict[str, Any]]) -> str:

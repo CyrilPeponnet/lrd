@@ -12,7 +12,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from lrd.engine.base import Executor, ExecutorResult, LaunchError, TranscriptEvent, run_subprocess
+from lrd.engine.base import (
+    Executor,
+    ExecutorResult,
+    LaunchError,
+    TranscriptEvent,
+    board_task,
+    run_subprocess,
+)
 
 #: What only a provider says. Kept narrow on purpose: a false positive here
 #: drops a real result from every aggregate, silently, which is worse than
@@ -241,7 +248,9 @@ class ClaudeCodeExecutor(Executor):
             # This process's environment plus the profile's own overrides —
             # ANTHROPIC_BASE_URL and a credential point one profile at a
             # gateway without redirecting every Claude Code on the machine.
-            argv, env = await self.launch(args, work_dir, {"LRD_TASK_ID": task_id})
+            argv, env = await self.launch(
+                args, work_dir, {"LRD_TASK_ID": board_task(task_id, kwargs)}
+            )
 
             before = self._git_snapshot(work_dir)
 

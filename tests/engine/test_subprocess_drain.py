@@ -3,6 +3,8 @@
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from lrd.engine.base import run_subprocess
 
 
@@ -62,6 +64,26 @@ class TestTaskIdTravels:
 
         monkeypatch.setattr("lrd.engine.executors.pi.run_subprocess", fake)
         await PiExecutor().execute("g", temp_dir, "task-42")
+
+        assert seen["env"]["LRD_TASK_ID"] == "task-42"
+
+    @pytest.mark.parametrize("adapter", ["pi", "claude_code"])
+    async def test_a_retry_still_names_its_board_task(  # type: ignore[no-untyped-def]
+        self, temp_dir: Path, monkeypatch, adapter: str
+    ) -> None:
+        """A gate retry runs as `<task>-r1`; the CLI inside it must still find `<task>`."""
+        import importlib
+
+        module = importlib.import_module(f"lrd.engine.executors.{adapter}")
+        cls = {"pi": "PiExecutor", "claude_code": "ClaudeCodeExecutor"}[adapter]
+        seen: dict[str, dict[str, str]] = {}
+
+        async def fake(args, **kw):  # type: ignore[no-untyped-def]
+            seen["env"] = kw.get("env") or {}
+            return (b"", b"", 0, False)
+
+        monkeypatch.setattr(module, "run_subprocess", fake)
+        await getattr(module, cls)().execute("g", temp_dir, "task-42-r1", board_task_id="task-42")
 
         assert seen["env"]["LRD_TASK_ID"] == "task-42"
 

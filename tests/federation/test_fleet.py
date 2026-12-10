@@ -1020,7 +1020,7 @@ class TestWaitingOnAPeer:
         assert [t.task_id for t in alice.bbs.get_approved_tasks()] == [task.task_id]
         back = alice.bbs.get_task(task.task_id).value
         assert "ACME-2026-8814" in back.context  # carried into the retry
-        assert back.peer_result == "ACME-2026-8814 affects flask"
+        assert back.peer_result.endswith("  ACME-2026-8814 affects flask")  # attributed
 
     def test_it_resumes_only_once(self, alice: Instance) -> None:
         """A second result — a retry, another peer — must not restart it."""
@@ -1258,18 +1258,13 @@ class TestAskingIsNotDelegating:
         assert not again.success
         assert "message m1 already has an answer (answered)" in (again.error or "")
 
-    def test_the_cli_gives_a_second_exchange_its_own_id(self, alice: Instance) -> None:
+    def test_a_second_exchange_gets_its_own_id(self, alice: Instance) -> None:
         """A peer keys what it accepted by the message id; a second question
         under the first one's id would be taken for the same work."""
-        from argparse import Namespace
-
-        from lrd.cli.commands.fleet import _exchange_id
-
-        (alice.data_path / "agent.md").write_text("---\nname: alice\n---\nalice\n")
-        args = Namespace(data_path=str(alice.data_path))
-        assert _exchange_id(args, alice.fleet, "t1") == "t1"
-        alice.fleet.send(FleetMessage(task_id="t1", to="bob", goal="first?"))
-        assert _exchange_id(args, alice.fleet, "t1") == "t1~2"
+        first = alice.fleet.send(FleetMessage(task_id="t1", to="bob", goal="first?"))
+        second = alice.fleet.send(FleetMessage(task_id="t1", to="carol", goal="second?"))
+        assert (first.value, second.value) == ("t1", "t1~2")
+        assert {m.task_id: m.to for m in alice.fleet.outbox()} == {"t1": "bob", "t1~2": "carol"}
 
 
 class TestAnswerLookup:

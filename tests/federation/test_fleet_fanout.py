@@ -818,3 +818,99 @@ class TestDelegatesSettleToo:
         back = coord.bbs.get_task(task.task_id).value
         assert back.state is TaskState.APPROVED
         assert "no freeze" in back.context and "restarted on bob" in back.context
+
+
+class TestFromTheLiveRun:
+    """Three defects a live three-instance run found."""
+
+    def test_a_send_from_a_stale_view_does_not_replace_the_first(
+        self, tmp_path: Path, remote: str, fleet4: dict[str, Instance]  # noqa: F811
+    ) -> None:
+        """Two sends from one task, the second from a mirror the daemon's fetch rolled back.
+
+        It picked the first's id, its push was rejected, and the re-applied write
+        put it over the first: both peers ran it, and the join resumed on one answer.
+        """
+        from lrd.federation.fleet import Fleet, FleetConfig
+
+        coord, bob, dave = fleet4["coord"], fleet4["bob"], fleet4["dave"]
+        task = running_task(coord)
+        stale = Fleet(
+            tmp_path / "coord-stale" / "data",
+            FleetConfig(remote=remote),
+            "coord",
+            key_path=coord.data_path / "private" / "keys" / "id_ed25519",
+        )
+        assert stale.fetch().success  # its view, before the first send lands
+
+        first = coord.fleet.send(
+            FleetMessage(task_id=task.task_id, to="bob", goal="load on bob?", intent="ask")
+        )
+        second = stale.send(
+            FleetMessage(task_id=task.task_id, to="dave", goal="load on dave?", intent="ask")
+        )
+        assert first.value == task.task_id and second.value == f"{task.task_id}~2"
+        for sent in (first, second):
+            coord.bbs.note_sent(task.task_id, str(sent.value), "ask")
+
+        coord.fleet.fetch()
+        assert {m.task_id: m.to for m in coord.fleet.outbox()} == {
+            task.task_id: "bob",
+            f"{task.task_id}~2": "dave",
+        }
+        coord.bbs.park_for_peer(task.task_id)
+        for peer, load in ((bob, "0.1"), (dave, "0.2")):
+            assert peer.connector.sync()["imported"] == 1
+            finish_imported(peer, f"{peer.name}: {load}")
+            if peer is bob:
+                assert coord.connector.sync()["closed"] == 0  # dave's answer is still owed
+        assert coord.connector.sync()["closed"] == 1
+        back = coord.bbs.get_task(task.task_id).value
+        assert "bob: 0.1" in back.context and "dave: 0.2" in back.context
+
+    def test_an_id_the_board_used_is_not_reused(self, fleet4: dict[str, Instance]) -> None:
+        coord = fleet4["coord"]
+        sent = coord.fleet.send(
+            FleetMessage(task_id="t1", to="bob", goal="again?"), taken={"t1", "t1~2"}
+        )
+        assert sent.value == "t1~3" and coord.fleet.outbox()[0].on_task == "t1"
+
+    def test_a_resumed_run_is_told_who_answered_what(
+        self, fleet4: dict[str, Instance], after_deadline
+    ) -> None:
+        coord, bob, carol, dave = (fleet4[n] for n in ("coord", "bob", "carol", "dave"))
+        task = running_task(coord)
+        ids = fan_out(coord, task, ["bob", "carol", "dave"], deadline=deadline_in("10m"))
+        bob.connector.sync()
+        carol.connector.sync()
+        dave.connector.sync()
+        finish_imported(bob, "bob: load 0.42")
+        after_deadline()
+        assert coord.connector.sync()["closed"] == 1
+
+        told = coord.bbs.get_task(task.task_id).value.peer_result
+        assert (
+            f'- bob (message {ids[0]}, you asked "Load on cluster bob?"):\n  bob: load 0.42' in told
+        )
+        assert f"- carol (message {ids[1]}" in told
+        assert "  no answer from carol (declined: missing cluster:carol)" in told
+        assert "  no answer from dave (timeout: deadline" in told
+
+    def test_the_resume_prompt_carries_the_attribution(self, fleet4: dict[str, Instance]) -> None:
+        from types import SimpleNamespace
+
+        from lrd.runtime.daemon import AgentDaemon, DaemonConfig
+
+        coord, bob = fleet4["coord"], fleet4["bob"]
+        task = running_task(coord)
+        fan_out(coord, task, ["bob"])
+        bob.connector.sync()
+        finish_imported(bob, "bob: load 0.42")
+        coord.connector.sync()
+        back = coord.bbs.get_task(task.task_id).value
+        back.session = "sess-1"
+
+        daemon = AgentDaemon(coord.data_path, DaemonConfig())
+        plan = daemon._resume_plan(back, SimpleNamespace(resumes_sessions=True))
+        assert plan is not None and plan[0] == "sess-1"
+        assert "- bob (message" in plan[1] and "bob: load 0.42" in plan[1]

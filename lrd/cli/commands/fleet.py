@@ -736,7 +736,14 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
     # for an answer that could never arrive reported its peer as unresponsive
     # while that peer had already answered.
     on_task = os.environ.get("LRD_TASK_ID", "")
-    message_id = _exchange_id(args, fleet, on_task) if on_task else f"{agent.name}-{stamp}"
+    board, asking = _asking_task(args, on_task)
+    if on_task and asking is None:
+        # Read as depth 0 and addressed to nothing, it would let imported work be sent on.
+        err(f"LRD_TASK_ID={on_task} is not a task on this board")
+        return 1
+    used = asking.used_ids() if asking is not None else set()
+    taken = {m.task_id for m in fleet.outbox()} | used
+    message_id = _next_id(on_task, taken) if on_task else f"{agent.name}-{stamp}"
     message = FleetMessage(
         task_id=message_id,
         on_task=on_task if message_id != on_task else "",
@@ -753,10 +760,13 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
         meta=meta,
         deadline=deadline,
     )
-    sent = fleet.send(message, origin_depth=_task_depth(args, on_task))
+    depth = asking.depth if asking is not None else 0
+    sent = fleet.send(message, origin_depth=depth, taken=used)
     if not sent.success:
         err(sent.error or "could not send")
         return 1
+    if board is not None and asking is not None:
+        board.note_sent(on_task, str(sent.value), message.intent)  # so `settle` waits for it
     ok(f"Sent {message.task_id} to {recipient}")
     print("It is queued in your ref; the peer picks it up on its next sync.")
     return 0
@@ -776,10 +786,10 @@ def _parse_meta(pairs: list[str]) -> tuple[dict[str, str], str]:
     return (meta, f"--meta: {bad}") if bad else (meta, "")
 
 
-def _task_depth(args: argparse.Namespace, task_id: str) -> int:
-    """How many hops the asking task has travelled: 0 outside a task or when unreadable."""
+def _asking_task(args: argparse.Namespace, task_id: str) -> tuple[Any, Any]:
+    """The board and the task `task_id` names on it: (None, None) outside a task or if unreadable."""
     if not task_id:
-        return 0
+        return None, None
     from contextlib import suppress
 
     from lrd.federation.bbs import BBS
@@ -787,33 +797,15 @@ def _task_depth(args: argparse.Namespace, task_id: str) -> int:
 
     with suppress(Exception):
         agent = load_agent(Path(args.data_path) / "agent.md")
-        found = BBS(Path(args.data_path), agent.name, agent.fingerprint).get_task(task_id)
+        board = BBS(Path(args.data_path), agent.name, agent.fingerprint)
+        found = board.get_task(task_id)
         if found.success and found.value is not None:
-            return int(found.value.depth)
-    return 0
+            return board, found.value
+    return None, None
 
 
-def _exchange_id(args: argparse.Namespace, fleet: Any, task_id: str) -> str:
-    """The id for a new exchange on `task_id`: the task's own id the first time.
-
-    A peer keys what it accepted by that id, so asking a second question
-    under the first one's id would be read as the same work and never
-    imported. Later exchanges get `<task>~2`, `<task>~3`, …
-    """
-    from contextlib import suppress
-
-    from lrd.federation.bbs import BBS
-    from lrd.identity.agent import load_agent
-
-    taken = {m.task_id for m in fleet.outbox()}
-    with suppress(Exception):  # a board we cannot read: the outbox alone decides
-        agent = load_agent(Path(args.data_path) / "agent.md")
-        found = BBS(Path(args.data_path), agent.name, agent.fingerprint).get_task(task_id)
-        if found.success and found.value is not None:
-            taken |= set(found.value.exchanges) | set(found.value.asks)
-            taken |= set(found.value.fleet_sent)
-            if found.value.peer_result:
-                taken.add(task_id)
+def _next_id(task_id: str, taken: set[str]) -> str:
+    """`task_id` the first time, then `<task>~2`, `<task>~3`, …: a first guess `Fleet.send` settles."""
     candidate, n = task_id, 1
     while candidate in taken:
         n += 1
