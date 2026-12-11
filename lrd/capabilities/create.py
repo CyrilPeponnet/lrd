@@ -606,7 +606,7 @@ def _create_data_structure(data_path: Path) -> None:
 
 
 #: Where a child installs Hive from: the framework's own requirement.
-HIVE = "hive @ git+https://github.com/CyrilPeponnet/hive.git@v0.13.0"
+HIVE = "hive @ git+https://github.com/CyrilPeponnet/hive.git@v0.13.1"
 
 
 def _create_default_config(config_path: Path, name: str) -> None:

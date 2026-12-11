@@ -78,7 +78,7 @@ authenticated.
 Install the `lrd` command with [uv][uv], straight from a release tag. No clone needed:
 
 ```bash
-uv tool install "lrd[tui] @ git+https://github.com/CyrilPeponnet/lrd.git@v0.8.3"
+uv tool install "lrd[tui] @ git+https://github.com/CyrilPeponnet/lrd.git@v0.8.4"
 
 # An instance is one agent: its identity, memory and board, in a git repo of its own.
 lrd create my-agent --role "Maintains the billing service" -o ~/my-agent
@@ -90,7 +90,7 @@ lrd tui                                               # watch it live
 ```
 
 To try it without installing anything, prefix a command with
-`uvx --from "lrd @ git+https://github.com/CyrilPeponnet/lrd.git@v0.8.3"`.
+`uvx --from "lrd @ git+https://github.com/CyrilPeponnet/lrd.git@v0.8.4"`.
 To move to another release, run `uv tool install --force` with its tag.
 
 An instance created this way runs on the installed `lrd`, and `lrd create` says so.
