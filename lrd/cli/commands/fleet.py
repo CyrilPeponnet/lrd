@@ -687,19 +687,23 @@ def cmd_fleet_send(args: argparse.Namespace) -> int:
                 console.print("  [dim]no trusted peers — see 'lrd fleet peers'[/dim]")
             return 1
 
-        # Through the seam, so choosing a peer is an evolvable decision with a
-        # tape, exactly like choosing which profiles race. Same question.
+        # The daemon's one peer question, so it is asked the same way everywhere.
+        # An explicit send wants someone else, even for work this instance could run.
+        from lrd.core.capability import unmet
+
         allowed = {c.peer.agent_id: c for c in eligible}
-        recipient = daemon._policy.decide(
-            "peer",
-            {
-                "goal": goal,
-                "kind": getattr(args, "kind", "") or "",
-                "needs": needs,
-                "peers": [c.facts() for c in ordered],
-            },
-            validate=lambda choice: str(choice) if str(choice) in allowed else None,
+        missing = unmet(needs, daemon._declared_tokens()) or ["sent with lrd fleet send"]
+        recipient = daemon._choose_peer(
+            ordered,
+            goal=goal,
+            kind=getattr(args, "kind", "") or "",
+            needs=needs,
+            declined=[],
+            task_id=os.environ.get("LRD_TASK_ID", ""),
+            local_missing=missing,
         )
+        if recipient not in allowed:  # a policy that keeps it here: the best eligible peer
+            recipient = eligible[0].peer.agent_id
         console.print(f"[dim]› {escape(recipient)} chosen: {allowed[recipient].reason()}[/dim]")
 
     if outbox.confined():

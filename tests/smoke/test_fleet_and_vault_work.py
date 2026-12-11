@@ -147,6 +147,43 @@ class TestFleet:
         _run(a, "fleet", "send", "--peer", "b-01", "go on", expect=1)
         assert "is not a task on this board" in " ".join(capsys.readouterr().err.split())
 
+    @pytest.mark.parametrize("sender_has_it", [False, True])
+    def test_a_send_with_no_peer_named_picks_the_one_that_can(
+        self, two_instances, capsys, sender_has_it: bool
+    ) -> None:
+        """Defect: with no `--peer`, the policy was asked without `local_missing`,
+        kept the work here, and the send crashed with `KeyError: ''`."""
+        import yaml
+
+        a, b = two_instances
+        for root, tokens in (
+            (b, ["role:developer"]),
+            (a, ["role:developer"] if sender_has_it else []),
+        ):
+            config = yaml.safe_load((root / "config.yaml").read_text())
+            config["daemon"]["capabilities"] = tokens
+            (root / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+        _run(b, "fleet", "sync")
+        _run(a, "fleet", "sync")
+        _run(a, "bbs", "trust", "add", "b-01", _fingerprint(b), "--level", "delegated")
+        capsys.readouterr()
+
+        _run(
+            a,
+            "fleet",
+            "send",
+            "--needs",
+            "role:developer",
+            "--intent",
+            "delegate",
+            "--kind",
+            "question",
+            "--",
+            "who owns the billing service?",
+        )
+        out = " ".join(capsys.readouterr().out.split())
+        assert "b-01 chosen" in out and "to b-01" in out
+
     def test_an_unconfigured_fleet_says_so_rather_than_failing_oddly(
         self, instance: Path, capsys
     ) -> None:
