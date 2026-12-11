@@ -1,6 +1,6 @@
 [project]
 name = "lrd"
-version = "0.8.4"
+version = "0.8.5"
 description = "LRD - A self-evolving agent orchestrator driving commodity executors"
 readme = "README.md"
 requires-python = ">=3.12"
