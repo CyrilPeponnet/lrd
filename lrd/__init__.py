@@ -9,4 +9,4 @@ Layers:
 - federation: Task queue (BBS), connectors, Matrix (optional)
 """
 
-__version__ = "0.8.8"
+__version__ = "0.8.9"
