@@ -265,6 +265,18 @@ wheels = [
 ]
 
 [[package]]
+name = "croniter"
+version = "7.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "python-dateutil" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/54/17/3c60d4cf8c8768f8a116328f94ddb2f205e64d5afbb1bcb85f315bfbbf42/croniter-7.0.0.tar.gz", hash = "sha256:a0b2568303c774f6a4ea2d4ce2e72b1ee911029c7070d64a1befe05cdb107f5a", size = 191123, upload-time = "2026-11-09T06:52:40.106Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4c/89/10f9987ebdef47dbe9db94e9c00dcbd91a6ff1aa46ad58bee5b50fa454c9/croniter-7.0.0-py3-none-any.whl", hash = "sha256:92090bce3cef195a037a46b78430c4cdd6250e90671d9d7dcd9e486147daaca4", size = 63225, upload-time = "2026-11-09T06:52:38.545Z" },
+]
+
+[[package]]
 name = "distlib"
 version = "0.4.3"
 source = { registry = "https://pypi.org/simple" }
@@ -546,11 +558,16 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
+    { name = "croniter" },
     { name = "httpx" },
     { name = "textual" },
 ]
+cron = [
+    { name = "croniter" },
+]
 dev = [
     { name = "black" },
+    { name = "croniter" },
     { name = "flake8" },
     { name = "isort" },
     { name = "mypy" },
@@ -574,6 +591,9 @@ tui = [
 requires-dist = [
     { name = "argcomplete", specifier = ">=3.0" },
     { name = "black", marker = "extra == 'dev'", specifier = ">=24.0" },
+    { name = "croniter", marker = "extra == 'all'", specifier = ">=2.0" },
+    { name = "croniter", marker = "extra == 'cron'", specifier = ">=2.0" },
+    { name = "croniter", marker = "extra == 'dev'", specifier = ">=2.0" },
     { name = "flake8", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "hive", git = "https://github.com/CyrilPeponnet/hive.git?rev=v0.14.0" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.27" },
@@ -595,7 +615,7 @@ requires-dist = [
     { name = "textual", marker = "extra == 'tui'", specifier = ">=0.80" },
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6" },
 ]
-provides-extras = ["tui", "surface", "all", "dev"]
+provides-extras = ["tui", "surface", "cron", "all", "dev"]
 
 [[package]]
 name = "markdown-it-py"

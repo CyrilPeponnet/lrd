@@ -899,10 +899,32 @@ daemon:
   # Inputs
   connectors:
     webhook: {port: 8080}
-    cron:
+    cron:                      # needs the cron extra: lrd[cron]
       schedules:
         - {schedule: "0 * * * *", goal: "hourly maintenance"}
 ```
+
+A schedule carries what a submitted task does. Only `schedule` and `goal` are needed;
+an unknown key or a bad value leaves that schedule out with a warning. The daemon
+re-reads the schedules when `config.yaml` changes.
+
+```yaml
+        - task_id: nightly-sweep        # names the schedule; its tasks come from cron:nightly-sweep
+          schedule: "0 2 * * *"
+          goal: "Run the sweep playbook"
+          timezone: UTC                 # the zone the expression and the day are read in; default local
+          executor: pi-fast             # profile to run on
+          verifier: "python3 /srv/checks/sweep.py"
+          kind: sweep
+          context: {scope: all}         # becomes the task context, with the firing's facts under `cron`
+          metadata: {owner: ops}        # copied into context.cron.metadata
+          overlap: skip                 # or skip_if_running: true; skip while the last run is unfinished
+          max_per_day: 1                # 0, the default, is no cap
+          priority: normal
+          enabled: true
+```
+
+A skipped firing is logged as a `cron_skipped` run-log event with the reason.
 
 ---
 
@@ -965,7 +987,7 @@ Generated from the command registry; `lrd <command> --help` has the details.
 ```
 lrd answer <message_id> <value> [--as …]   # Answer a question a task asked
 lrd ask <question> [--options …] [--to …]   # Ask a person a question from inside a task, then end your turn
-lrd bbs connector add cron <schedule> <goal> [--task-id …]   # Add cron schedule
+lrd bbs connector add cron <schedule> <goal> [--task-id …] [--executor …] [--verifier …] [--timezone …] [--overlap …] [--max-per-day …]   # Add cron schedule
 lrd bbs connector add webhook [--port …] [--host …] [--secret …]   # Add webhook connector
 lrd bbs connector list   # List configured connectors
 lrd bbs connector remove <connector_name>   # Remove a connector

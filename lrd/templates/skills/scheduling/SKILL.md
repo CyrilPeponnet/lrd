@@ -65,12 +65,16 @@ otherwise — work that waits for a human is meant to wait.
 ```bash
 lrd bbs connector add cron "0 9 * * *" "Morning health check"
 lrd bbs connector add cron "0 * * * *" "Check for alerts"
+lrd bbs connector add cron "0 2 * * *" "Nightly sweep" --task-id sweep \
+    --timezone UTC --overlap skip --max-per-day 1 --executor <profile> --verifier "<check command>"
 lrd bbs connector list
 lrd bbs connector remove <name>
 ```
 
 `minute hour day month weekday` — `*/5 * * * *` every five minutes, `0 9 * * 1-5`
-weekdays at nine.
+weekdays at nine. `--overlap skip` holds a firing while the last run is unfinished
+and `--max-per-day` caps the runs per day; skipped firings are logged as
+`cron_skipped`.
 
 ## External triggers
 

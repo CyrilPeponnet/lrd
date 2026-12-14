@@ -293,12 +293,12 @@ class AgentDaemon(
         from lrd.federation.connectors import (
             CronConnector,
             CronConnectorConfig,
-            CronSchedule,
             FleetConnector,
             FleetConnectorConfig,
             WebhookConnector,
             WebhookConnectorConfig,
         )
+        from lrd.federation.connectors.cron import schedules_from
 
         connector: BBSConnector
         for name, conn_config in self.config.connectors.items():
@@ -340,18 +340,16 @@ class AgentDaemon(
                     self._connectors.append(connector)
 
                 elif name == "cron":
-                    schedules = [
-                        CronSchedule(
-                            schedule=s.get("schedule", "0 * * * *"),
-                            goal=s.get("goal", "scheduled task"),
-                            task_id=s.get("task_id", ""),
-                            priority=s.get("priority", "normal"),
-                        )
-                        for s in conn_config.get("schedules", [])
-                    ]
+                    schedules, problems = schedules_from(conn_config or {})
+                    for problem in problems:
+                        warn(f"{problem}; that schedule is left out")
                     connector = CronConnector(
                         self._bbs,
-                        CronConnectorConfig(schedules=schedules),
+                        CronConnectorConfig(
+                            schedules=schedules,
+                            # Re-read when it changes, so a schedule edit needs no restart.
+                            config_path=os.environ.get("LRD_CONFIG", ""),
+                        ),
                     )
                     self._connectors.append(connector)
 

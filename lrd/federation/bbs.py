@@ -509,6 +509,9 @@ class BBS:
             self._trust_cache = self._load_trust()
 
         entry = self._trust_cache.get(agent_id)
+        if entry is None and ":" in agent_id:
+            # `cron:*` covers `cron:<schedule>`; without it no schedule auto-approved.
+            entry = self._trust_cache.get(agent_id.split(":", 1)[0] + ":*")
         return entry.level if entry else TrustLevel.NONE
 
     def set_trust(

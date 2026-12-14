@@ -102,6 +102,11 @@ def _delegation_peer(data_path: Path, config_arg: str | None, task_id: str) -> s
         # so offering real task ids here would suggest values that mean
         # something else entirely.
         arg("--task-id", help="Optional task ID"),
+        arg("--executor", help="Executor profile the task runs on"),
+        arg("--verifier", help="Command that must pass for the task to count as done"),
+        arg("--timezone", help="Zone the schedule is read in (e.g. UTC); default local"),
+        arg("--overlap", choices=["allow", "skip"], help="skip: don't fire while the last run is unfinished"),
+        arg("--max-per-day", type=int, help="At most N runs per day in the schedule's zone"),
     ],
     defaults={"connector_type": "cron"},
 )
@@ -141,12 +146,19 @@ def cmd_bbs_connector_add(args: argparse.Namespace) -> int:
         if "cron" not in config["daemon"]["connectors"]:
             config["daemon"]["connectors"]["cron"] = {"schedules": []}
 
-        schedule_entry = {
+        schedule_entry: dict[str, Any] = {
             "schedule": args.schedule,
             "goal": args.goal,
         }
-        if hasattr(args, "task_id") and args.task_id:
-            schedule_entry["task_id"] = args.task_id
+        for key in ("task_id", "executor", "verifier", "timezone", "overlap", "max_per_day"):
+            if getattr(args, key, None):
+                schedule_entry[key] = getattr(args, key)
+        from lrd.federation.connectors.cron import schedules_from
+
+        _, problems = schedules_from({"schedules": [schedule_entry]})
+        if problems:
+            err(problems[0])
+            return 1
 
         config["daemon"]["connectors"]["cron"]["schedules"].append(schedule_entry)
         ok(f"Added cron schedule: {args.schedule} -> {args.goal}")
