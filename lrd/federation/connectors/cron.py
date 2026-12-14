@@ -158,7 +158,7 @@ class CronConnector(BaseConnector):
         self._tasks: list[asyncio.Task[None]] = []
         self._watcher: asyncio.Task[None] | None = None
         self._cron_iters: dict[str, Any] = {}
-        self._seen: float | None = None
+        self._seen: tuple[float | None, ...] = ()
 
     @property
     def name(self) -> str:
@@ -176,7 +176,9 @@ class CronConnector(BaseConnector):
         try:
             import croniter  # noqa: F401
         except ImportError as err:
-            raise ImportError("croniter required for the cron connector: install lrd[cron]") from err
+            raise ImportError(
+                "croniter required for the cron connector: install lrd[cron]"
+            ) from err
 
         self._running = True
         self._start_schedules()
@@ -217,29 +219,38 @@ class CronConnector(BaseConnector):
 
     # --- reload ------------------------------------------------------------
 
-    def _mtime(self) -> float | None:
-        try:
-            return Path(self._config.config_path).stat().st_mtime
-        except OSError:
-            return None
+    def _mtime(self) -> tuple[float | None, ...]:
+        """When `config.yaml` and its `config.local.yaml` overlay last changed."""
+        from lrd.core.config import local_path
+
+        path = Path(self._config.config_path)
+        stamps: list[float | None] = []
+        for file in (path, local_path(path)):
+            try:
+                stamps.append(file.stat().st_mtime)
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
 
     async def _watch(self) -> None:
-        """Re-read the schedules when the config file changes, without a daemon restart."""
+        """Re-read the schedules when the config changes, without a daemon restart."""
         while self._running:
             await asyncio.sleep(RELOAD_EVERY)
             seen = self._mtime()
-            if seen is None or seen == self._seen:
+            if seen == self._seen:
                 continue
             self._seen = seen
             await self.reload()
 
     async def reload(self) -> bool:
-        """Read the schedules again from the config file; restart them if they changed."""
+        """Read the schedules again, as the daemon read them; restart them if they changed."""
         import yaml
 
+        from lrd.core.config import get_nested, load_config
+
         try:
-            raw = yaml.safe_load(Path(self._config.config_path).read_text()) or {}
-            section = ((raw.get("daemon") or {}).get("connectors") or {}).get("cron") or {}
+            raw = load_config(self._config.config_path)
+            section = get_nested(raw, "daemon", "connectors", "cron", default=None) or {}
         except (OSError, yaml.YAMLError, AttributeError) as error:
             print(f"Cron: config not re-read ({error}); schedules kept")
             return False

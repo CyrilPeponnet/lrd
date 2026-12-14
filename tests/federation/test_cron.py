@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -49,7 +50,12 @@ def _connector(tmp_path: Path, *entries: dict) -> CronConnector:
 def _board(tmp_path: Path) -> BBS:
     """A board with the `cron:*` delegation `lrd create` grants."""
     bbs = BBS(tmp_path, "a-01", "SHA256:a01")
-    bbs.set_trust(agent_id="cron:*", fingerprint="internal:cron", level=TrustLevel.DELEGATED, granted_by="genesis")
+    bbs.set_trust(
+        agent_id="cron:*",
+        fingerprint="internal:cron",
+        level=TrustLevel.DELEGATED,
+        granted_by="genesis",
+    )
     return bbs
 
 
@@ -59,7 +65,9 @@ def _fire(connector: CronConnector, index: int = 0):
 
 
 class TestAScheduleCarriesWhatAGatewayTaskDoes:
-    def test_executor_verifier_kind_context_and_metadata_reach_the_task(self, tmp_path: Path) -> None:
+    def test_executor_verifier_kind_context_and_metadata_reach_the_task(
+        self, tmp_path: Path
+    ) -> None:
         connector = _connector(tmp_path, SWEEP)
         task = _fire(connector)
 
@@ -141,7 +149,12 @@ class TestGuards:
 
     def test_the_day_is_the_schedules_day(self) -> None:
         late_utc = "2026-12-14T23:30:00+00:00"
-        assert _day(late_utc, CronSchedule(schedule="* * * * *", goal="g", timezone="UTC").zone()).isoformat() == "2026-12-14"
+        assert (
+            _day(
+                late_utc, CronSchedule(schedule="* * * * *", goal="g", timezone="UTC").zone()
+            ).isoformat()
+            == "2026-12-14"
+        )
         tokyo = CronSchedule(schedule="* * * * *", goal="g", timezone="Asia/Tokyo").zone()
         assert _day(late_utc, tokyo).isoformat() == "2026-12-15"
 
@@ -209,8 +222,69 @@ class TestReload:
         assert [s.goal for s in connector._config.schedules] == ["keep"]
 
 
+class TestReloadReadsWhatTheDaemonRead:
+    """Reload read `config.yaml` alone: schedules kept in `config.local.yaml`
+    were never reloaded, and touching `config.yaml` replaced them with none."""
+
+    def _watching(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, steps) -> list[str]:
+        from lrd.core.config import load_config
+        from lrd.federation.connectors import cron
+
+        monkeypatch.setattr(cron, "RELOAD_EVERY", 0.01)
+        config = tmp_path / "config.yaml"
+        local = tmp_path / "config.local.yaml"
+        config.write_text("daemon: {max_concurrent: 1}\n")
+        local.write_text(
+            yaml.safe_dump(
+                {
+                    "daemon": {
+                        "connectors": {"cron": {"schedules": [{"goal": "kev", "task_id": "kev"}]}}
+                    }
+                }
+            )
+        )
+        section = load_config(config)["daemon"]["connectors"]["cron"]  # as the daemon builds it
+        schedules, _ = schedules_from(section)
+        connector = CronConnector(
+            _board(tmp_path), CronConnectorConfig(schedules=schedules, config_path=str(config))
+        )
+
+        async def run() -> list[str]:
+            await connector.start()
+            for n, step in enumerate(steps, start=1):
+                step(config, local)
+                os.utime(local if step.__name__.endswith("local") else config, (1e9 + n, 1e9 + n))
+                await asyncio.sleep(0.1)
+            ids = [s.task_id for s in connector._config.schedules]
+            await connector.stop()
+            return ids
+
+        return asyncio.run(run())
+
+    def test_touching_config_yaml_keeps_the_local_schedules(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def touch_config(config: Path, local: Path) -> None:
+            config.write_text("daemon: {max_concurrent: 2}\n")
+
+        assert self._watching(tmp_path, monkeypatch, [touch_config]) == ["kev"]
+
+    def test_an_edit_to_config_local_yaml_reloads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def edit_local(config: Path, local: Path) -> None:
+            entries = [{"goal": "kev", "task_id": "kev"}, {"goal": "more", "task_id": "more"}]
+            local.write_text(
+                yaml.safe_dump({"daemon": {"connectors": {"cron": {"schedules": entries}}}})
+            )
+
+        assert self._watching(tmp_path, monkeypatch, [edit_local]) == ["kev", "more"]
+
+
 class TestCronTrust:
-    def test_the_genesis_cron_trust_covers_every_schedule_and_nothing_else(self, tmp_path: Path) -> None:
+    def test_the_genesis_cron_trust_covers_every_schedule_and_nothing_else(
+        self, tmp_path: Path
+    ) -> None:
         """`lrd create` trusts `cron:*`; exact-id lookup left every cron task pending."""
         bbs = _board(tmp_path)
         assert bbs.get_trust("cron:nightly") is TrustLevel.DELEGATED
