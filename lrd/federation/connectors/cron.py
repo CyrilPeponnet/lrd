@@ -23,7 +23,7 @@ import asyncio
 import contextlib
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -32,8 +32,6 @@ from lrd.federation.connectors import BaseConnector, ConnectorConfig
 if TYPE_CHECKING:
     from lrd.federation.bbs import BBS, Task
 
-#: Task states a run of a schedule does not come back from.
-_ENDED = ("completed", "failed", "rejected")
 #: How often the config file is checked for changed schedules, in seconds.
 RELOAD_EVERY = 10.0
 
@@ -116,7 +114,7 @@ class CronConnectorConfig(ConnectorConfig):
     schedules: list[CronSchedule] = field(default_factory=list)
     # Internal cron tasks are auto-approved by default
     auto_approve: bool = True
-    # The config file to re-read for changed schedules; None: read once at start.
+    # The config file to re-read for changed schedules; empty: read once at start.
     config_path: str = ""
 
 
@@ -308,20 +306,18 @@ class CronConnector(BaseConnector):
         }
         if schedule.timezone:
             facts["timezone"] = schedule.timezone
-        result = self.bbs.publish_task(
+        task = self.submit_to_bbs(
             goal=schedule.goal,
-            submitter_id=schedule.submitter,
-            submitter_fingerprint=self._generate_fingerprint(schedule.task_id),
             context=_context(schedule.context, facts),
             priority=schedule.priority,
-            source=self.source_type,
+            submitter_id=schedule.submitter,
+            submitter_fingerprint=self._generate_fingerprint(schedule.task_id),
             verifier=schedule.verifier,
             executor=schedule.executor,
             kind=schedule.kind,
         )
-        task: Task | None = result.value if result.success else None
         if task is None:
-            print(f"Cron '{schedule.task_id}' failed to create task: {result.error}")
+            print(f"Cron '{schedule.task_id}' failed to create task")
             return None
         print(f"Cron '{schedule.task_id}' triggered: {task.task_id}")
 
@@ -338,7 +334,7 @@ class CronConnector(BaseConnector):
             return ""
         runs = [t for t in self.bbs.get_all_tasks() if t.submitter_id == schedule.submitter]
         if schedule.overlap == "skip":
-            going = [t for t in runs if t.state.value not in _ENDED]
+            going = sorted((t for t in runs if not t.state.ended), key=lambda t: t.created_at)
             if going:
                 return f"its last run {going[-1].task_id} is still {going[-1].state.value}"
         if schedule.max_per_day:
@@ -364,7 +360,7 @@ def _context(given: dict[str, Any] | str | None, facts: dict[str, Any]) -> str:
     return f"{given}\n\ncron: {json.dumps(facts)}"
 
 
-def _day(created_at: str, zone: tzinfo | None) -> Any:
+def _day(created_at: str, zone: tzinfo | None) -> date | None:
     """The calendar day a task was created on, in the schedule's zone."""
     try:
         when = datetime.fromisoformat(created_at)

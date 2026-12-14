@@ -44,7 +44,7 @@ from __future__ import annotations
 import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from lrd.federation.bbs import BBS, Task
@@ -132,6 +132,7 @@ class BaseConnector(ABC):
         priority: str = "normal",
         submitter_id: str | None = None,
         submitter_fingerprint: str | None = None,
+        **fields: Any,
     ) -> Task | None:
         """Submit a task to BBS.
 
@@ -141,6 +142,7 @@ class BaseConnector(ABC):
             priority: Task priority.
             submitter_id: Override submitter ID.
             submitter_fingerprint: Override fingerprint.
+            **fields: Further task fields (verifier, executor, kind, ...).
 
         Returns:
             Created Task if successful, None otherwise.
@@ -152,6 +154,7 @@ class BaseConnector(ABC):
             context=context,
             priority=priority,
             source=self.source_type,
+            **fields,
         )
 
         if not result.success:

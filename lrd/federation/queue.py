@@ -70,6 +70,11 @@ class TaskState(Enum):
     FAILED = "failed"  # Done with error
     REJECTED = "rejected"  # Not approved
 
+    @property
+    def ended(self) -> bool:
+        """Nothing resumes from this state."""
+        return self in (TaskState.COMPLETED, TaskState.FAILED, TaskState.REJECTED)
+
 
 @dataclass
 class Task:
@@ -901,7 +906,7 @@ class TaskQueue:
         note: dict[str, Any] = {}
 
         def change(task: Task) -> str:
-            if task.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.REJECTED):
+            if task.state.ended:
                 return f"task {task_id} is {task.state.value}; reopen it with this note"
             note.update(
                 id=len(task.notes) + 1,

@@ -64,9 +64,6 @@ class FleetConnectorConfig(ConnectorConfig):
 #: How long an expired ask is watched for a late answer.
 LATE_WINDOW = 86400.0
 
-#: Task states nothing resumes from.
-_ENDED = ("completed", "failed", "rejected")
-
 
 @dataclass
 class Closing:
@@ -507,7 +504,7 @@ class FleetConnector(BaseConnector):
                 if message.task_id in answers:  # `fleet await` reads the peer's results/, kept
                     closing.drop.append(f"{OUTBOX}/{message.task_id}.json")
                 continue
-            if task.state.value not in _ENDED:
+            if not task.state.ended:
                 if message.task_id not in task.fleet_sent:
                     self.bbs.note_sent(local_id, message.task_id, message.intent)
                 held = task.answers.get(message.task_id, {})
@@ -527,7 +524,7 @@ class FleetConnector(BaseConnector):
                 task = found.value if found.success else None
                 if (
                     task is None
-                    or task.state.value in _ENDED
+                    or task.state.ended
                     or all(m.task_id in task.exchanges for m in messages)
                 ):
                     # Already resumed, or the task is over: nothing waits for these.

@@ -159,7 +159,7 @@ def candidates(data_path: str | Path) -> list[dict[str, Any]]:
                     "task_id": task.task_id,
                 }
             )
-        if task.state in (TaskState.COMPLETED, TaskState.FAILED, TaskState.REJECTED):
+        if task.state.ended:
             said = task.headline or task.reason
             out.append(
                 {
