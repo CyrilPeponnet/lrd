@@ -319,8 +319,8 @@ wheels = [
 
 [[package]]
 name = "hive"
-version = "0.14.2"
-source = { git = "https://github.com/CyrilPeponnet/hive.git?rev=v0.14.2#be9ddd839ccf051dd59350c65072c3b44da09f65" }
+version = "0.14.5"
+source = { git = "https://github.com/CyrilPeponnet/hive.git?rev=v0.14.5#6b5f2a06b7c1ad802b04b7c242eeb5c9ec81dbac" }
 dependencies = [
     { name = "argcomplete" },
     { name = "pyyaml" },
@@ -545,7 +545,7 @@ wheels = [
 
 [[package]]
 name = "lrd"
-version = "0.8.9"
+version = "0.8.10"
 source = { editable = "." }
 dependencies = [
     { name = "argcomplete" },
@@ -595,7 +595,7 @@ requires-dist = [
     { name = "croniter", marker = "extra == 'cron'", specifier = ">=2.0" },
     { name = "croniter", marker = "extra == 'dev'", specifier = ">=2.0" },
     { name = "flake8", marker = "extra == 'dev'", specifier = ">=7.0" },
-    { name = "hive", git = "https://github.com/CyrilPeponnet/hive.git?rev=v0.14.2" },
+    { name = "hive", git = "https://github.com/CyrilPeponnet/hive.git?rev=v0.14.5" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.27" },
     { name = "httpx", marker = "extra == 'surface'", specifier = ">=0.27" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.13" },
